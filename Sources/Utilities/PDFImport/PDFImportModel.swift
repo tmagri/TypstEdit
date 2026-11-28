@@ -180,6 +180,9 @@ struct PDFTableData: Sendable, Equatable, Codable {
     /// Column boundaries in points (ruled tables), used to join a table
     /// that continues on the next page.
     var columnEdges: [CGFloat] = []
+    /// Pictures that sit inside a cell (photo columns). Keyed by the cell's
+    /// top-left grid position, so a picture travels with its text.
+    var cellImages: [PDFCellImage] = []
 
     var columnCount: Int { rows.map(\.count).max() ?? 0 }
     var isEmpty: Bool { rows.isEmpty || columnCount == 0 }
@@ -199,10 +202,57 @@ struct PDFCellSpan: Sendable, Equatable, Codable {
     var columnSpan: Int
 }
 
+/// A picture drawn inside a table cell.
+///
+/// The placement rect comes from the page's content stream (the unit square
+/// under the CTM at the `Do` operator), so its size and position are exact.
+/// The bytes are the embedded image itself, extracted from the page's
+/// `/Resources /XObject` — never a re-render of the page, so the picture
+/// keeps its full resolution. The bytes live in the transient document only:
+/// they are written to an asset file at crop time and the JSON carries the
+/// path, which keeps the encoded document small.
+struct PDFCellImage: Sendable, Equatable, Codable {
+    /// Cell position (top-left of the cell or its span).
+    var row: Int
+    var column: Int
+    /// Where the picture is drawn, in display space.
+    var rect: CGRect
+    /// The page drew this picture above the cell's text, so it is emitted
+    /// before the text rather than after it.
+    var aboveText: Bool = false
+    /// The file written next to the `.typ`, relative to its folder.
+    var relativePath: String?
+    /// The picture itself, before it is written to `relativePath`.
+    var data: Data? = nil
+    var isJPEG: Bool = false
+
+    private enum CodingKeys: String, CodingKey {
+        case row, column, rect, aboveText, relativePath, isJPEG
+    }
+}
+
 struct PDFFigure: Sendable, Equatable, Codable {
     /// The cropped image on disk, relative to the output `.typ`'s folder.
     var relativePath: String?
     var caption: String?
+    /// The picture when the figure is one image drawn by the page (a photo,
+    /// a chart or a logo): its own bytes, not a re-render of the region. The
+    /// crop is the fallback for vector drawings and page furniture.
+    var embeddedImage: PDFEmbeddedImage? = nil
+}
+
+/// One picture read out of a PDF page, with its placement rectangle.
+struct PDFEmbeddedImage: Sendable, Equatable, Codable {
+    /// Where the page draws it, in display space.
+    var rect: CGRect
+    var relativePath: String?
+    /// The bytes, before they are written to `relativePath`.
+    var data: Data? = nil
+    var isJPEG: Bool = false
+
+    private enum CodingKeys: String, CodingKey {
+        case rect, relativePath, isJPEG
+    }
 }
 
 struct PDFFormula: Sendable, Equatable, Codable {
@@ -330,7 +380,7 @@ struct PDFTextRun: Sendable, Equatable {
 struct PDFRegion: Sendable, Equatable {
     enum Kind: Sendable, Equatable {
         case table(PDFTableData)
-        case figure
+        case figure(PDFFigure)
         /// Ruled region full of short text that did not resolve to a clean
         /// grid. Becomes a complex table (AI) or an image.
         case complexTable(cellText: [PDFTextRun])

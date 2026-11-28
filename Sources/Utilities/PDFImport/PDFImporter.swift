@@ -74,20 +74,24 @@ struct PDFImporter: Sendable {
             }
             // Ruled tables first: their rules also keep text runs from
             // crossing cell borders.
-            let layer: (runs: [PDFTextRun], all: [PDFTextRun], tables: [PDFRegion])? = options.forceOCR ? nil : autoreleasepool {
+            let layer: (runs: [PDFTextRun], all: [PDFTextRun], tables: [PDFRegion], images: [PDFImagePlacement])? = options.forceOCR ? nil : autoreleasepool {
                 let rulings = PDFLatticeTables.rulings(page: page, displaySize: size)
                 let links = PDFPageExtractor.linkTargets(for: page)
                 guard var runs = PDFPageExtractor.textLayerRuns(for: page, barriers: rulings.vertical, links: links) else { return nil }
                 PDFPageExtractor.applyInkWeight(page: page, displaySize: size, runs: &runs, sizesTrusted: !scanned)
                 let all = runs
-                let lattice = PDFLatticeTables.tables(from: rulings, runs: runs)
+                // The page's own pictures, with their placement rects. Read
+                // before the table pass so a photo column keeps its pictures.
+                let images = PDFImages.on(page: page)
+                let lattice = PDFLatticeTables.tables(from: rulings, runs: runs, images: images)
                 runs = runs.enumerated().filter { !lattice.consumed.contains($0.offset) }.map(\.element)
-                return (runs, all, lattice.regions)
+                return (runs, all, lattice.regions, images)
             }
             if let layer {
                 var item = PageWork(index: index, size: size, runs: layer.runs, presetTables: layer.tables,
                                     engine: .textLayer, sizesTrusted: !scanned)
                 item.bodySample = layer.all
+                item.images = layer.images
                 work.append(item)            } else if let image = autoreleasepool(invoking: { PDFPageExtractor.render(page, scale: 3) }) {
                 progress("Recognising text on page \(index + 1)…")
                 let ocr = await PDFPageExtractor.recognize(image, page: page, displaySize: size, textLayer: nil)
@@ -176,7 +180,8 @@ struct PDFImporter: Sendable {
                 }
                 if options.extractFigures {
                     let figures = PDFPageExtractor.detectFigures(page: page, displaySize: item.size, runs: runs,
-                                                                 tableRects: regions.map(\.rect))
+                                                                 tableRects: regions.map(\.rect),
+                                                                 maskedRuns: item.sizeSample)
                     runs = runs.enumerated().filter { !figures.absorbed.contains($0.offset) }.map(\.element)
                     // Small line-shaped "figures" are often text drawn as
                     // outlines (section numbers, headings): read them back.
@@ -185,6 +190,14 @@ struct PDFImporter: Sendable {
                         if case .figure = region.kind,
                            let text = PDFPageExtractor.textInLineShapedRegion(page: page, rect: region.rect, known: item.sizeSample) {
                             recovered += text
+                        } else if case .figure(let existing) = region.kind,
+                                  let image = embeddedImage(in: region.rect, page: page, images: item.images) {
+                            // The region is one picture the page draws: keep
+                            // the picture itself, at full resolution, instead
+                            // of re-rendering the area.
+                            var figure = existing
+                            figure.embeddedImage = image
+                            regions.append(PDFRegion(kind: .figure(figure), rect: region.rect))
                         } else {
                             regions.append(region)
                         }
@@ -256,10 +269,28 @@ struct PDFImporter: Sendable {
         /// Every text run on the page, table cells included, for judging
         /// the body size: in a manual, table text *is* the body text.
         var bodySample: [PDFTextRun] = []
+        /// The page's own pictures, read from the content stream, with their
+        /// placement rects and bytes.
+        var images: [PDFImagePlacement] = []
         var sizeSample: [PDFTextRun] { bodySample.isEmpty ? runs : bodySample }
     }
 
     // MARK: - Crops
+
+    /// The single picture a figure region contains, when it is one.
+    ///
+    /// A region that the page fills with exactly one image is that image: its
+    /// own bytes beat a re-render of the area, and a vector chart or a shaded
+    /// text box (no image at all) is left to the crop fallback.
+    private func embeddedImage(in rect: CGRect, page: PDFPage,
+                               images: [PDFImagePlacement]) -> PDFEmbeddedImage? {
+        let inside = images.filter { image in
+            PDFPageExtractor.insideFraction(image.rect, rect) >= 0.6
+        }
+        guard inside.count == 1, let image = inside.first,
+              let data = image.data, !data.isEmpty else { return nil }
+        return PDFEmbeddedImage(rect: image.rect, relativePath: nil, data: data, isJPEG: image.isJPEG)
+    }
 
     /// Removes crops a previous import of the same file wrote, so a re-import
     /// never leaves stale images. Only files matching the importer's own
@@ -267,7 +298,7 @@ struct PDFImporter: Sendable {
     private func removeStaleCrops() {
         let manager = FileManager.default
         guard let names = try? manager.contentsOfDirectory(atPath: assetsDirectory.path) else { return }
-        for name in names where name.range(of: #"^p\d+-(figure|table|equation)\d+\.png$"#, options: .regularExpression) != nil {
+        for name in names where name.range(of: #"^p\d+-(figure|table|equation|image)\d+\.(png|jpg)$"#, options: .regularExpression) != nil {
             try? manager.removeItem(at: assetsDirectory.appendingPathComponent(name))
         }
     }
@@ -289,9 +320,30 @@ struct PDFImporter: Sendable {
             guard let page = pdf.page(at: pageIndex) else { continue }
             var counters: [String: Int] = [:]
 
-            func crop(_ rect: CGRect, kind: String) -> String? {
+            func fileName(_ kind: String, _ ext: String) -> String {
                 counters[kind, default: 0] += 1
-                let name = "p\(pageIndex + 1)-\(kind)\(counters[kind]!).png"
+                return "p\(pageIndex + 1)-\(kind)\(counters[kind]!).\(ext)"
+            }
+
+            /// Writes bytes a page already carries (an embedded picture).
+            func save(_ data: Data, kind: String, ext: String) -> String? {
+                let name = fileName(kind, ext)
+                do {
+                    if !created {
+                        try FileManager.default.createDirectory(at: assetsDirectory, withIntermediateDirectories: true)
+                        created = true
+                    }
+                    try data.write(to: assetsDirectory.appendingPathComponent(name))
+                    return "\(assetsFolderName)/\(name)"
+                } catch {
+                    warnings.append("Could not save \(name): \(error.localizedDescription)")
+                    return nil
+                }
+            }
+
+            /// Renders a region of the page (vector drawings, page furniture).
+            func crop(_ rect: CGRect, kind: String) -> String? {
+                let name = fileName(kind, "png")
                 let padded = rect.insetBy(dx: -1.5, dy: -1.5)
                     .intersection(CGRect(origin: .zero, size: document.pages[p].size))
                 guard !padded.isNull,
@@ -315,10 +367,34 @@ struct PDFImporter: Sendable {
                 switch block.content {
                 case .figure(var figure):
                     guard options.extractFigures else { continue }
-                    figure.relativePath = crop(block.rect, kind: "figure")
+                    // A figure that is one embedded picture is saved as that
+                    // picture, not as a render of the area: no resampling, no
+                    // page background, no neighbouring ink.
+                    if var embedded = figure.embeddedImage, let data = embedded.data {
+                        embedded.relativePath = save(data, kind: "figure", ext: embedded.isJPEG ? "jpg" : "png")
+                        embedded.data = nil
+                        figure.embeddedImage = embedded
+                        figure.relativePath = embedded.relativePath
+                    } else {
+                        figure.relativePath = crop(block.rect, kind: "figure")
+                    }
                     document.pages[p].blocks[b].content = .figure(figure)
-                case .table(var table) where table.isComplex:
-                    table.imagePath = crop(block.rect, kind: "table")
+                case .table(var table):
+                    // Pictures inside cells are written for every table, not
+                    // only the irregular ones: a photo column is regular by
+                    // geometry and irregular only in what it holds.
+                    if options.extractFigures {
+                        for index in table.cellImages.indices {
+                            guard let data = table.cellImages[index].data else { continue }
+                            table.cellImages[index].relativePath = save(
+                                data, kind: "image",
+                                ext: table.cellImages[index].isJPEG ? "jpg" : "png")
+                            table.cellImages[index].data = nil
+                        }
+                    }
+                    if table.isComplex {
+                        table.imagePath = crop(block.rect, kind: "table")
+                    }
                     document.pages[p].blocks[b].content = .table(table)
                 case .formula(var formula):
                     formula.imagePath = crop(block.rect, kind: "equation")
@@ -330,12 +406,74 @@ struct PDFImporter: Sendable {
         }
     }
 
-    /// Detects a figure that repeats at the same position in the top margin
-    /// band across multiple pages (a running header logo), crops it once as
-    /// `header-logo.png`, sets `document.runningHeaderLogo`, and removes the
-    /// duplicate figure blocks from each page.
+    /// Detects the picture that repeats in the top margin band across pages
+    /// (a running header logo), writes it once as `header-logo.png`, sets
+    /// `document.runningHeaderLogo`, and removes the figure blocks that hold
+    /// it.
+    ///
+    /// The pictures themselves are the evidence: a logo is an image XObject
+    /// drawn at the same place on most pages, so its bytes repeat and its
+    /// rectangle repeats. Reading it that way is exact — a blob found in a
+    /// render also contains the rule under the heading, so its width drifts
+    /// from page to page and the cluster never forms.
     private func extractHeaderLogo(_ document: inout PDFImportedDocument, pdf: PDFDocument, created: inout Bool) {
         guard options.extractFigures, document.pages.count >= 2 else { return }
+        let threshold = max(2, (document.pages.count + 1) / 2)
+
+        // Pictures in the top band of each page, grouped by their bytes.
+        struct Candidate { var pages: Set<Int>; var rect: CGRect; var image: PDFImagePlacement }
+        var groups: [Data: Candidate] = [:]
+        for p in document.pages.indices {
+            let pageSize = document.pages[p].size
+            guard pageSize.height > 0,
+                  let page = pdf.page(at: document.pages[p].index) else { continue }
+            for image in PDFImages.on(page: page) {
+                guard image.rect.minY >= pageSize.height * 0.78,
+                      let data = image.data, !data.isEmpty else { continue }
+                if var candidate = groups[data] {
+                    candidate.pages.insert(p)
+                    groups[data] = candidate
+                } else {
+                    groups[data] = Candidate(pages: [p], rect: image.rect, image: image)
+                }
+            }
+        }
+        // The topmost repeating picture is the logo.
+        guard let winner = groups.values
+            .filter({ $0.pages.count >= threshold })
+            .max(by: { a, b in
+                if a.pages.count != b.pages.count { return a.pages.count < b.pages.count }
+                return a.rect.maxY < b.rect.maxY
+            }),
+              let data = winner.image.data else {
+            extractHeaderLogoFromBlocks(&document, pdf: pdf, created: &created)
+            return
+        }
+
+        do {
+            if !created {
+                try FileManager.default.createDirectory(at: assetsDirectory, withIntermediateDirectories: true)
+                created = true
+            }
+            let name = "header-logo.\(winner.image.isJPEG ? "jpg" : "png")"
+            try data.write(to: assetsDirectory.appendingPathComponent(name))
+            document.runningHeaderLogo = "\(assetsFolderName)/\(name)"
+        } catch {
+            // If the logo cannot be written, leave the figure blocks intact.
+            return
+        }
+        // Drop any figure block that held the logo: it would otherwise be
+        // emitted twice (once in the header, once in the body).
+        for p in winner.pages {
+            document.pages[p].blocks.removeAll { block in
+                block.kind == .figure && block.rect.intersects(winner.rect.insetBy(dx: -4, dy: -4))
+            }
+        }
+    }
+
+    /// Fallback for a logo drawn as vectors (no image XObject): a figure that
+    /// repeats at the same place in the top band becomes the header image.
+    private func extractHeaderLogoFromBlocks(_ document: inout PDFImportedDocument, pdf: PDFDocument, created: inout Bool) {
         var candidates: [(page: Int, block: Int, rect: CGRect)] = []
         for p in document.pages.indices {
             let pageSize = document.pages[p].size
@@ -365,6 +503,7 @@ struct PDFImporter: Sendable {
             .max(by: { $0.count < $1.count }),
               let first = winner.first,
               let pdfPage = pdf.page(at: document.pages[first.page].index) else { return }
+
         let padded = first.rect.insetBy(dx: -1.5, dy: -1.5)
             .intersection(CGRect(origin: .zero, size: document.pages[first.page].size))
         guard !padded.isNull,
@@ -378,14 +517,15 @@ struct PDFImporter: Sendable {
             let name = "header-logo.png"
             try PDFPageExtractor.writePNG(image, to: assetsDirectory.appendingPathComponent(name))
             document.runningHeaderLogo = "\(assetsFolderName)/\(name)"
-            // Remove the duplicate logo figures from every page.
-            let toRemove = Dictionary(grouping: winner, by: \.page).mapValues { Set($0.map(\.block)) }
-            for (p, blockSet) in toRemove {
-                document.pages[p].blocks = document.pages[p].blocks.enumerated()
-                    .filter { !blockSet.contains($0.offset) }.map(\.element)
-            }
         } catch {
-            // If logo crop fails, leave the figure blocks intact.
+            // If the logo cannot be written, leave the figure blocks intact.
+            return
+        }
+        // Remove the duplicate logo figures from every page.
+        let toRemove = Dictionary(grouping: winner, by: \.page).mapValues { Set($0.map(\.block)) }
+        for (p, blockSet) in toRemove {
+            document.pages[p].blocks = document.pages[p].blocks.enumerated()
+                .filter { !blockSet.contains($0.offset) }.map(\.element)
         }
     }
 

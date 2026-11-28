@@ -981,8 +981,8 @@ enum PDFLayoutAnalyzer {
         switch region.kind {
         case .table(let table):
             return PDFImportedBlock(kind: .table, rect: region.rect, content: .table(table))
-        case .figure:
-            return PDFImportedBlock(kind: .figure, rect: region.rect, content: .figure(PDFFigure()))
+        case .figure(let figure):
+            return PDFImportedBlock(kind: .figure, rect: region.rect, content: .figure(figure))
         case .complexTable(let cellRuns):
             var table = PDFTableData(rows: groupIntoRows(cellRuns).map { row in row.members.map { cellRuns[$0].text } })
             table.isComplex = true

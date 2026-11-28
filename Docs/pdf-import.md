@@ -46,7 +46,8 @@ Use **File → Import → PDF (Force OCR)…** when the imported text is incorre
 | Ruled tables | From the lines that draw the cells. Merged cells become `rowspan` and `colspan`. Column widths are kept. A table that continues on the next page becomes one table. |
 | Other tables | From text alignment, and from terms with descriptions (a glossary or a site chart). |
 | Code samples | A box of code lines becomes a raw block. Line breaks and indents are kept. |
-| Figures | Ink on the page that is not text, cropped to PNG with its caption. |
+| Figures | Ink on the page that is not text, with its caption. A figure that is one picture the page draws (a photo, chart or logo) is saved as that picture's own bytes — full resolution, no page background — with a PNG crop of the region as the fallback for vector drawings and page furniture. |
+| Pictures in table cells | A photo column keeps its pictures: each is saved as its own file and placed in the cell that held it, above or below the cell's text as the page drew it. Two pictures side by side in one cell stay side by side. |
 | Formulas | Display formulas become images. With AI, they become Typst math. |
 | Page furniture | Running headers, footers and page numbers are removed. A printed table of contents becomes `#outline()`. |
 

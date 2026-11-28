@@ -1052,7 +1052,8 @@ enum PDFPageExtractor {
     /// Renders the page at 1 px per point, paints every text run and table
     /// white, and looks for connected blobs of what remains. That catches
     /// embedded photos and vector charts alike, with no model.
-    static func detectFigures(page: PDFPage, displaySize: CGSize, runs: [PDFTextRun], tableRects: [CGRect]) -> FigureDetection {
+    static func detectFigures(page: PDFPage, displaySize: CGSize, runs: [PDFTextRun],
+                              tableRects: [CGRect], maskedRuns: [PDFTextRun]? = nil) -> FigureDetection {
         let width = Int(displaySize.width), height = Int(displaySize.height)
         guard width > 20, height > 20,
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
@@ -1063,7 +1064,7 @@ enum PDFPageExtractor {
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         page.draw(with: .cropBox, to: context)
         context.setFillColor(gray: 1, alpha: 1)
-        for run in runs { context.fill(run.rect.insetBy(dx: -1.5, dy: -1.5)) }
+        for run in (maskedRuns ?? runs) { context.fill(run.rect.insetBy(dx: -1.5, dy: -1.5)) }
         for rect in tableRects { context.fill(rect.insetBy(dx: -3, dy: -3)) }
 
         guard let data = context.data?.assumingMemoryBound(to: UInt8.self) else {
@@ -1200,7 +1201,7 @@ enum PDFPageExtractor {
             }
             // Shaded boxes full of prose are text, not figures.
             if chars >= 250 && textCoverage >= 0.2 { continue }
-            regions.append(PDFRegion(kind: .figure, rect: rect))
+            regions.append(PDFRegion(kind: .figure(PDFFigure()), rect: rect))
             absorbed.formUnion(inside)
         }
         // Largest first, a few per page: outlined headings are few, and each

@@ -145,14 +145,26 @@ enum PDFImportEmitter {
         guard !rows.isEmpty else { return "" }
         let columns = table.columnCount
         if !table.spans.isEmpty { return typstSpannedGrid(table, rows: rows, columns: columns) }
+        // Pictures, grouped by the cell that holds them.
+        var imagesAt: [[Int]: [PDFCellImage]] = [:]
+        for image in table.cellImages {
+            imagesAt[[image.row, image.column], default: []].append(image)
+        }
         var lines = ["#table(", "  columns: \(columnSpec(table, columns: columns)),", "  align: left,"]
         let headerCount = min(table.headerRows, rows.count - 1)
         if headerCount > 0 {
-            let cells = rows.prefix(headerCount).flatMap { $0 }.map(cell).joined(separator: ", ")
+            let cells = rows.prefix(headerCount).enumerated().flatMap { rowIndex, row in
+                row.enumerated().map { column, text in
+                    cell(text, images: imagesAt[[rowIndex, column]] ?? [], cellWidth: cellWidth(table, column: column))
+                }
+            }.joined(separator: ", ")
             lines.append("  table.header(\(cells)),")
         }
-        for row in rows.dropFirst(max(headerCount, 0)) {
-            lines.append("  " + row.map(cell).joined(separator: ", ") + ",")
+        for (rowIndex, row) in rows.dropFirst(max(headerCount, 0)).enumerated() {
+            let actual = rowIndex + max(headerCount, 0)
+            lines.append("  " + row.enumerated().map { column, text in
+                cell(text, images: imagesAt[[actual, column]] ?? [], cellWidth: cellWidth(table, column: column))
+            }.joined(separator: ", ") + ",")
         }
         lines.append(")")
         return lines.joined(separator: "\n")
@@ -183,14 +195,21 @@ enum PDFImportEmitter {
                 }
             }
         }
+        // Pictures, grouped by the cell that holds them.
+        var imagesAt: [[Int]: [PDFCellImage]] = [:]
+        for image in table.cellImages {
+            imagesAt[[image.row, image.column], default: []].append(image)
+        }
         // A header row must not be crossed by a span from below it.
         let header = table.headerRows > 0 && !table.spans.contains { $0.row == 0 && $0.rowSpan > 1 } ? 1 : 0
         var lines = ["#table(", "  columns: \(columnSpec(table, columns: columns)),", "  align: left + horizon,"]
         for (r, row) in rows.enumerated() {
             var cells: [String] = []
             for (c, text) in row.enumerated() where !covered.contains([r, c]) {
-                let content = cell(text)
-                if let span = spanAt[[r, c]] {
+                let span = spanAt[[r, c]]
+                let width = cellWidth(table, column: c, spanning: span?.columnSpan ?? 1)
+                let content = cell(text, images: imagesAt[[r, c]] ?? [], cellWidth: width)
+                if let span {
                     var arguments = ["x: \(c)", "y: \(r)"]
                     if span.rowSpan > 1 { arguments.append("rowspan: \(span.rowSpan)") }
                     if span.columnSpan > 1 { arguments.append("colspan: \(span.columnSpan)") }
@@ -207,13 +226,111 @@ enum PDFImportEmitter {
         return lines.joined(separator: "\n")
     }
 
+    /// A cell's width in points, when the rules gave it. `spanning` is the
+    /// cell's colspan, so a picture centred in a merged cell is sized to the
+    /// whole cell rather than to its first column.
+    private static func cellWidth(_ table: PDFTableData, column: Int, spanning: Int = 1) -> CGFloat? {
+        guard table.columnEdges.count == table.columnCount + 1,
+              column >= 0, column + spanning < table.columnEdges.count else { return nil }
+        return table.columnEdges[column + spanning] - table.columnEdges[column]
+    }
+
     private static func cell(_ text: String) -> String {
         "[\(escapeMarkup(text, atLineStart: false))]"
     }
 
+    /// A cell's content: its text, then the pictures drawn inside it.
+    ///
+    /// A picture is sized to the cell rather than to the page: the width it
+    /// occupied in the source cell, capped to the cell's own width, so a
+    /// photo column keeps its pictures at their original size instead of
+    /// overflowing the column.
+    private static func cell(_ text: String, images: [PDFCellImage], cellWidth: CGFloat?) -> String {
+        "[\(cellBody(text, images: images, cellWidth: cellWidth))]"
+    }
+
+    private static func cellBody(_ text: String, images: [PDFCellImage], cellWidth: CGFloat?) -> String {
+        let escaped = escapeMarkup(text, atLineStart: false)
+        let drawn = images.compactMap { image -> DrawnPicture? in
+            guard let path = image.relativePath else { return nil }
+            return DrawnPicture(path: path, rect: image.rect, aboveText: image.aboveText)
+        }
+        guard !drawn.isEmpty else { return escaped }
+
+        // Pictures the page drew abreast stay abreast: a cell holding two
+        // screenshots side by side is a row of pictures, not a column. Each
+        // row becomes a grid, and rows are stacked like any other content.
+        func rendered(_ row: [DrawnPicture]) -> String {
+            let widths = fittedWidths(row, cellWidth: cellWidth)
+            let cells = zip(row, widths).map { picture, width in
+                "[#image(\"\(escapeString(picture.path))\", width: \(formatPoints(width)))]"
+            }
+            guard cells.count > 1 else { return String(cells[0].dropFirst().dropLast()) }
+            return "#grid(columns: \(cells.count), column-gutter: 2pt, align: horizon, \(cells.joined(separator: ", ")))"
+        }
+        // A picture drawn above the text is emitted above it, so a caption
+        // keeps its place and a row of photos keeps its header.
+        let leading = pictureBlocks(drawn.filter(\.aboveText)).map(rendered)
+        let trailing = pictureBlocks(drawn.filter { !$0.aboveText }).map(rendered)
+        var parts = leading
+        if !escaped.isEmpty { parts.append(escaped) }
+        return (parts + trailing).joined(separator: " \\ ")
+    }
+
+    /// One picture ready for a cell, with the rect that says where the page
+    /// drew it.
+    private struct DrawnPicture {
+        var path: String
+        var rect: CGRect
+        var aboveText: Bool
+    }
+
+    /// The width each picture in a row gets, in points.
+    ///
+    /// A picture keeps the width it had on the page unless the row is wider
+    /// than the cell; then the row shrinks as a whole, so its pictures keep
+    /// their relative sizes instead of one overflowing the others.
+    private static func fittedWidths(_ row: [DrawnPicture], cellWidth: CGFloat?) -> [CGFloat] {
+        let natural = row.map(\.rect.width)
+        guard let cellWidth, cellWidth > 0 else { return natural }
+        let gutters = CGFloat(max(row.count - 1, 0)) * 2
+        let total = natural.reduce(0, +) + gutters
+        guard total > cellWidth else { return natural }
+        let scale = (cellWidth - gutters) / (total - gutters)
+        return natural.map { max(4, $0 * scale) }
+    }
+
+    /// Groups pictures into rows by the vertical band they occupy: pictures
+    /// whose rectangles overlap vertically were drawn abreast and belong in
+    /// the same row. The result is top to bottom, left to right.
+    private static func pictureBlocks(_ pictures: [DrawnPicture]) -> [[DrawnPicture]] {
+        let sorted = pictures.sorted {
+            if abs($0.rect.maxY - $1.rect.maxY) > 2 { return $0.rect.maxY > $1.rect.maxY }
+            return $0.rect.minX < $1.rect.minX
+        }
+        var blocks: [[DrawnPicture]] = []
+        for picture in sorted {
+            if let last = blocks.last, let reference = last.first {
+                // Same band when the rectangles overlap vertically by more
+                // than half of the shorter one.
+                let overlap = min(reference.rect.maxY, picture.rect.maxY) - max(reference.rect.minY, picture.rect.minY)
+                let shorter = min(reference.rect.height, picture.rect.height)
+                if overlap > shorter * 0.5 {
+                    blocks[blocks.count - 1].append(picture)
+                    continue
+                }
+            }
+            blocks.append([picture])
+        }
+        return blocks.map { $0.sorted { $0.rect.minX < $1.rect.minX } }
+    }
+
     private static func typstFigure(_ figure: PDFFigure, rect: CGRect, contentWidth: CGFloat) -> String? {
         guard let path = figure.relativePath else { return nil }
-        let width = widthPercent(rect.width, of: contentWidth)
+        // An embedded picture is written at its own placement size, so the
+        // figure matches the page; a crop is a render of the whole region.
+        let drawn = figure.embeddedImage?.rect ?? rect
+        let width = widthPercent(drawn.width, of: contentWidth)
         var text = "#figure(\n  image(\"\(escapeString(path))\", width: \(width)%),\n"
         if let caption = figure.caption {
             text += "  caption: [\(escapeMarkup(stripCaptionLabel(caption), atLineStart: false))],\n"

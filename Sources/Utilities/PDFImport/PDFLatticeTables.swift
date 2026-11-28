@@ -193,7 +193,12 @@ enum PDFLatticeTables {
     }
 
     /// Tables from touching rules, with words assigned to their cells.
-    static func tables(from rulings: Rulings, runs: [PDFTextRun]) -> Detection {
+    ///
+    /// `images` are the page's pictures with their placement rectangles; any
+    /// that fall inside a cell become that cell's content, so a photo column
+    /// keeps its pictures instead of losing them.
+    static func tables(from rulings: Rulings, runs: [PDFTextRun],
+                       images: [PDFImagePlacement] = []) -> Detection {
         guard !rulings.isEmpty else { return Detection(regions: [], consumed: []) }
 
         // Close any open 1-horizontal-rule frames (cut by page break) before coalescing.
@@ -281,7 +286,8 @@ enum PDFLatticeTables {
                 }
                 continue
             }
-            if let table = compactAndBuild(rooms: clusterRooms, grid: grid, runs: runs, consumed: &consumed) {
+            if let table = compactAndBuild(rooms: clusterRooms, grid: grid, runs: runs,
+                                           images: images, consumed: &consumed) {
                 regions.append(table)
             }
         }
@@ -469,7 +475,9 @@ enum PDFLatticeTables {
         return CGRect(x: x0, y: yBottom, width: x1 - x0, height: yTop - yBottom)
     }
 
-    private static func compactAndBuild(rooms roomsIn: [Room], grid: Grid, runs: [PDFTextRun], consumed: inout Set<Int>) -> PDFRegion? {
+    private static func compactAndBuild(rooms roomsIn: [Room], grid: Grid, runs: [PDFTextRun],
+                                        images: [PDFImagePlacement],
+                                        consumed: inout Set<Int>) -> PDFRegion? {
         var rooms = roomsIn
         var bandBounds = Set<Int>(), colBounds = Set<Int>()
         for room in rooms {
@@ -609,6 +617,42 @@ enum PDFLatticeTables {
             }
         }
 
+        // Pictures belong to the cell they are drawn in. A cell is chosen by
+        // the picture's centre when that lies inside it, otherwise by the
+        // largest overlap — the same rule that places text, so a photo and
+        // its caption in one cell stay together.
+        var cellImages: [PDFCellImage] = []
+        for image in images {
+            guard image.data != nil, image.rect.width >= 4, image.rect.height >= 4 else { continue }
+            let centre = CGPoint(x: image.rect.midX, y: image.rect.midY)
+            var best: (index: Int, area: CGFloat)?
+            for (index, cellRect) in cellRects.enumerated() {
+                if cellRect.contains(centre) { best = (index, .greatestFiniteMagnitude); break }
+                let overlap = cellRect.intersection(image.rect)
+                guard !overlap.isNull else { continue }
+                let area = overlap.width * overlap.height
+                if area > (best?.area ?? 0) { best = (index, area) }
+            }
+            guard let best else { continue }
+            // A picture that straddles two cells mostly outside this table is
+            // not a cell picture.
+            let area = image.rect.width * image.rect.height
+            if best.area < .greatestFiniteMagnitude, best.area < area * 0.4 { continue }
+            let room = localRooms[best.index]
+            // A picture above every line of the cell's text was drawn above
+            // it: the cell's text sits below the picture on the page. Text
+            // layer placeholders (U+FFFC) stand at the picture's own height
+            // and say nothing about where the prose is.
+            let words = roomRunIndices[best.index].map { runs[$0] }
+                .filter { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty && !$0.text.contains("\u{FFFC}") }
+            let textTop = words.map(\.rect.maxY).max()
+            let aboveText = textTop.map { image.rect.minY >= $0 } ?? false
+            cellImages.append(PDFCellImage(row: room.r0, column: room.c0, rect: image.rect,
+                                           aboveText: aboveText,
+                                           relativePath: nil, data: image.data, isJPEG: image.isJPEG))
+        }
+        cellImages.sort { ($0.rect.maxY, $0.rect.minX) > ($1.rect.maxY, $1.rect.minX) }
+
         guard used.contains(where: { !runs[$0].text.trimmingCharacters(in: .whitespaces).isEmpty }),
               tableGrid.contains(where: { $0.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) })
         else { return nil }
@@ -616,6 +660,7 @@ enum PDFLatticeTables {
 
         var table = PDFTableData(rows: tableGrid, headerRows: headerBold && headerHasText ? 1 : 0)
         table.spans = spans.sorted { ($0.row, $0.column) < ($1.row, $1.column) }
+        table.cellImages = cellImages
         table.columnEdges = localColXs
         table.isComplex = false
         return PDFRegion(kind: .table(table), rect: rect)

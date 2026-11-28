@@ -314,6 +314,130 @@ final class PDFImportTests: XCTestCase {
         XCTAssertEqual(table.spans.first?.columnSpan, 2, result.typst)
     }
 
+    /// A solid-colour raster image, for drawing a picture into a test PDF
+    /// with `CGContext.draw(_:in:)` (which embeds it as an Image XObject).
+    private func solidImage(width: Int, height: Int, red: UInt8, green: UInt8, blue: UInt8) -> CGImage {
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        for i in 0..<(width * height) {
+            pixels[i * 4] = red; pixels[i * 4 + 1] = green; pixels[i * 4 + 2] = blue; pixels[i * 4 + 3] = 255
+        }
+        let context = CGContext(data: &pixels, width: width, height: height, bitsPerComponent: 8,
+                                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        return context.makeImage()!
+    }
+
+    /// The colour of one pixel of a decoded image, as 8-bit RGB components.
+    private func pixel(_ image: CGImage, x: Int, y: Int) -> (UInt8, UInt8, UInt8) {
+        let width = image.width, height = image.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let context = CGContext(data: &pixels, width: width, height: height, bitsPerComponent: 8,
+                                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let offset = (y * width + x) * 4
+        return (pixels[offset], pixels[offset + 1], pixels[offset + 2])
+    }
+
+    /// A figure that is one embedded picture keeps its own bytes: the saved
+    /// file decodes back to the exact pixels drawn, with none of the
+    /// softening a render of the page region would add.
+    func testEmbeddedFigureSavesOriginalImageBytes() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("PDFImportTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("photo.pdf")
+
+        var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+        guard let pdf = CGContext(url as CFURL, mediaBox: &box, nil) else { return XCTFail("no PDF context") }
+        pdf.beginPDFPage(nil)
+        func draw(_ string: String, x: CGFloat, y: CGFloat, size: CGFloat = 11, bold: Bool = false) {
+            let font = CTFontCreateWithName((bold ? "Helvetica-Bold" : "Helvetica") as CFString, size, nil)
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: [.font: font]))
+            pdf.textPosition = CGPoint(x: x, y: y)
+            CTLineDraw(line, pdf)
+        }
+        draw("Site Survey", x: 72, y: 740, size: 16, bold: true)
+        draw("The team inspected the site and photographed the equipment below.", x: 72, y: 700)
+        let image = solidImage(width: 40, height: 30, red: 200, green: 30, blue: 30)
+        pdf.draw(image, in: CGRect(x: 200, y: 500, width: 120, height: 90))
+        pdf.endPDFPage()
+        pdf.closePDF()
+
+        let result = try await PDFImporter(sourceURL: url, outputDirectory: folder, baseName: "photo").run()
+        guard let figureBlock = result.document.blocks.first(where: { $0.kind == .figure }) else {
+            return XCTFail("no figure block: \(result.typst)")
+        }
+        guard case .figure(let figure) = figureBlock.content, let relativePath = figure.relativePath else {
+            return XCTFail("figure has no saved image: \(result.typst)")
+        }
+        let data = try Data(contentsOf: folder.appendingPathComponent(relativePath))
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let saved = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            return XCTFail("saved figure is not a decodable image")
+        }
+        // The embedded picture's own pixel grid (40×30), not the crop's
+        // render-scaled size.
+        XCTAssertEqual(saved.width, 40)
+        XCTAssertEqual(saved.height, 30)
+        let (r, g, b) = pixel(saved, x: 20, y: 15)
+        XCTAssertEqual(r, 200); XCTAssertEqual(g, 30); XCTAssertEqual(b, 30)
+    }
+
+    /// A picture drawn inside a ruled table's cell is kept with that cell:
+    /// the emitted Typst places an `#image(...)` in the cell that held it.
+    func testTableCellPictureIsPlacedInItsCell() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("PDFImportTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("catalog.pdf")
+
+        var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+        guard let pdf = CGContext(url as CFURL, mediaBox: &box, nil) else { return XCTFail("no PDF context") }
+        pdf.beginPDFPage(nil)
+        func text(_ string: String, x: CGFloat, y: CGFloat, size: CGFloat = 11) {
+            let font = CTFontCreateWithName("Helvetica" as CFString, size, nil)
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: [.font: font]))
+            pdf.textPosition = CGPoint(x: x, y: y)
+            CTLineDraw(line, pdf)
+        }
+        // A two-column, two-row ruled table: "Item" / "Picture" header, one
+        // data row holding a photo under "Picture".
+        let top: CGFloat = 700
+        pdf.setStrokeColor(gray: 0, alpha: 1)
+        pdf.setLineWidth(0.8)
+        for dy in [0.0, 24, 60] as [CGFloat] {
+            pdf.move(to: CGPoint(x: 72, y: top - dy)); pdf.addLine(to: CGPoint(x: 372, y: top - dy))
+        }
+        for x in [72.0, 222, 372] as [CGFloat] {
+            pdf.move(to: CGPoint(x: x, y: top - 60)); pdf.addLine(to: CGPoint(x: x, y: top))
+        }
+        pdf.strokePath()
+        text("Item", x: 90, y: top - 16)
+        text("Picture", x: 240, y: top - 16)
+        text("Widget", x: 90, y: top - 46)
+        // Clear of every rule, like a real photo in a cell (one that touched
+        // a border would occlude it in the rendered page and break the rule
+        // detection that reads the table's lines).
+        let image = solidImage(width: 40, height: 20, red: 20, green: 120, blue: 40)
+        pdf.draw(image, in: CGRect(x: 250, y: top - 48, width: 40, height: 20))
+        pdf.endPDFPage()
+        pdf.closePDF()
+
+        let result = try await PDFImporter(sourceURL: url, outputDirectory: folder, baseName: "catalog").run()
+        guard let table = result.document.blocks.compactMap({ block -> PDFTableData? in
+            if case .table(let t) = block.content { return t } else { return nil }
+        }).first else { return XCTFail("no table: \(result.typst)") }
+        XCTAssertEqual(table.cellImages.count, 1, result.typst)
+        guard let cellImage = table.cellImages.first, let relativePath = cellImage.relativePath else {
+            return XCTFail("cell picture was not saved: \(result.typst)")
+        }
+        // The data row (row 1), under "Picture" (column 1).
+        XCTAssertEqual(cellImage.row, 1, result.typst)
+        XCTAssertEqual(cellImage.column, 1, result.typst)
+        XCTAssertTrue(result.typst.contains("#image(\"\(relativePath)\""), result.typst)
+    }
+
     // MARK: - Safe PDFKit exception handling
 
     func testSafeAttributedStringCatchesException() {
@@ -375,3 +499,5 @@ final class PDFImportTests: XCTestCase {
     }
 
 }
+
+
