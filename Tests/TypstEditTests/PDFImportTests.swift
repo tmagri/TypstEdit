@@ -334,4 +334,44 @@ final class PDFImportTests: XCTestCase {
         XCTAssertNil(ObjCExceptionCatcher.safeAttributedString(for: page))
     }
 
+    func testLatticeCoalescesSplitSegmentsAndSeparatesAdjacentTables() {
+        typealias Line = PDFLatticeTables.Line
+        // Table 1: (100..220, y: 660..700), with left border drawn in two touching segments.
+        // Table 2: (220..340, y: 600..660), touching Table 1 only at corner (220, 660).
+        let rulings = PDFLatticeTables.Rulings(
+            horizontal: [
+                Line(position: 700, start: 100, end: 220),
+                Line(position: 680, start: 100, end: 220),
+                Line(position: 660, start: 100, end: 220),
+                Line(position: 660, start: 220, end: 340),
+                Line(position: 630, start: 220, end: 340),
+                Line(position: 600, start: 220, end: 340),
+            ],
+            vertical: [
+                Line(position: 100, start: 680, end: 700),
+                Line(position: 100, start: 660, end: 680),
+                Line(position: 160, start: 660, end: 700),
+                Line(position: 220, start: 660, end: 700),
+                Line(position: 220, start: 600, end: 660),
+                Line(position: 280, start: 600, end: 660),
+                Line(position: 340, start: 600, end: 660),
+            ]
+        )
+        let runs = [
+            run("A1", x: 110, y: 685, width: 20), run("B1", x: 170, y: 685, width: 20),
+            run("A2", x: 110, y: 665, width: 20), run("B2", x: 170, y: 665, width: 20),
+            run("C1", x: 230, y: 640, width: 20), run("D1", x: 290, y: 640, width: 20),
+            run("C2", x: 230, y: 610, width: 20), run("D2", x: 290, y: 610, width: 20),
+        ]
+        let detection = PDFLatticeTables.tables(from: rulings, runs: runs)
+        XCTAssertEqual(detection.regions.count, 2)
+        if case .table(let t1) = detection.regions[0].kind,
+           case .table(let t2) = detection.regions[1].kind {
+            XCTAssertEqual(t1.rows, [["A1", "B1"], ["A2", "B2"]])
+            XCTAssertEqual(t2.rows, [["C1", "D1"], ["C2", "D2"]])
+        } else {
+            XCTFail("Expected two separate tables")
+        }
+    }
+
 }

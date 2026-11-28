@@ -1232,6 +1232,32 @@ enum PDFLayoutAnalyzer {
             // First-line indent starts a new paragraph (list continuations are
             // indented under the marker, so lists are exempt).
             if currentRole == .body {
+                if !rightToLeft {
+                    let prevWidth = max(previous.rect.width, 1)
+                    let bigIndent = next.rect.minX - previous.rect.minX
+                    if bigIndent > 0.3 * prevWidth {
+                        let significant = previous.runs.filter { $0.rect.width > 0.2 * prevWidth }
+                        if significant.isEmpty {
+                            if let lastA = previous.runs.last, let lastB = next.runs.last {
+                                let implied = (lastA.rect.maxX - lastB.rect.maxX) - bigIndent
+                                if abs(implied) > 10.0 { return false }
+                            } else {
+                                return false
+                            }
+                        } else if abs(significant[0].rect.minX - next.rect.minX) > 10.0 {
+                            return false
+                        }
+                    }
+                    let nextWidth = max(next.rect.width, 1)
+                    let outdent = previous.rect.minX - next.rect.minX
+                    if outdent > 0.3 * nextWidth {
+                        let nextSignificant = next.runs.filter { $0.rect.width > 0.2 * nextWidth }
+                        if nextSignificant.isEmpty { return false }
+                        if abs(previous.rect.minX - nextSignificant[0].rect.minX) > 10.0 {
+                            return false
+                        }
+                    }
+                }
                 let indent: CGFloat = rightToLeft
                     ? firstLine.rect.maxX - next.rect.maxX
                     : next.rect.minX - firstLine.rect.minX

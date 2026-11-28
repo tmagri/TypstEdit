@@ -129,6 +129,7 @@ enum PDFLegacyFonts {
         // embedded font ("YUTWIP+Bwhebb"), which is what identifies the
         // encoding.
         state.fontNames = fontNames(of: pageRef)
+        state.fontWidths = fontWidths(of: pageRef)
 
         let table = CGPDFOperatorTableCreate()!
         defer { CGPDFOperatorTableRelease(table) }
@@ -139,6 +140,8 @@ enum PDFLegacyFonts {
         CGPDFOperatorTableSetCallback(table, "cm", legacyOpConcat)
         CGPDFOperatorTableSetCallback(table, "BT", legacyOpBeginText)
         CGPDFOperatorTableSetCallback(table, "Tf", legacyOpFont)
+        CGPDFOperatorTableSetCallback(table, "Tz", legacyOpHScale)
+        CGPDFOperatorTableSetCallback(table, "Tc", legacyOpCharSpacing)
         CGPDFOperatorTableSetCallback(table, "Tm", legacyOpTextMatrix)
         CGPDFOperatorTableSetCallback(table, "Td", legacyOpMoveLine)
         CGPDFOperatorTableSetCallback(table, "TD", legacyOpMoveLineAndLeading)
@@ -183,6 +186,66 @@ enum PDFLegacyFonts {
             box.names[String(cString: key)] = String(cString: base)
         }, Unmanaged.passUnretained(box).toOpaque())
         return box.names
+    }
+
+    /// Per-glyph advance widths from the `/W` array of each descendant CIDFont,
+    /// keyed by subset-stripped lowercase base font name.
+    static func fontWidths(of pageRef: CGPDFPage) -> [String: [Int: CGFloat]] {
+        guard let dictionary = pageRef.dictionary else { return [:] }
+        var resources: CGPDFDictionaryRef?
+        var fonts: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(dictionary, "Resources", &resources), let resources,
+              CGPDFDictionaryGetDictionary(resources, "Font", &fonts), let fonts else { return [:] }
+
+        final class Box { var map: [String: [Int: CGFloat]] = [:] }
+        let box = Box()
+        CGPDFDictionaryApplyFunction(fonts, { _, object, info in
+            guard let info else { return }
+            let box = Unmanaged<Box>.fromOpaque(info).takeUnretainedValue()
+            var font: CGPDFDictionaryRef?
+            guard CGPDFObjectGetValue(object, .dictionary, &font), let font else { return }
+            var descArr: CGPDFArrayRef?
+            guard CGPDFDictionaryGetArray(font, "DescendantFonts", &descArr), let descArr else { return }
+            var descObj: CGPDFObjectRef?
+            guard CGPDFArrayGetObject(descArr, 0, &descObj), let descObj else { return }
+            var descDict: CGPDFDictionaryRef?
+            guard CGPDFObjectGetValue(descObj, .dictionary, &descDict), let descDict else { return }
+            var base: UnsafePointer<CChar>?
+            guard CGPDFDictionaryGetName(font, "BaseFont", &base), let base else { return }
+            let baseKey = PDFLegacyFonts.baseName(String(cString: base))
+            var wArr: CGPDFArrayRef?
+            guard CGPDFDictionaryGetArray(descDict, "W", &wArr), let wArr else { return }
+            var widths: [Int: CGFloat] = [:]
+            let count = CGPDFArrayGetCount(wArr)
+            var i = 0
+            while i < count {
+                var el: CGPDFObjectRef?
+                guard CGPDFArrayGetObject(wArr, i, &el), let el, let startVal = legacyNumberValue(el) else { i += 1; continue }
+                let startCid = Int(startVal)
+                var nextEl: CGPDFObjectRef?
+                guard i + 1 < count, CGPDFArrayGetObject(wArr, i + 1, &nextEl), let nextEl else { i += 1; continue }
+                var innerArr: CGPDFArrayRef?
+                if CGPDFObjectGetValue(nextEl, .array, &innerArr), let innerArr {
+                    for j in 0..<CGPDFArrayGetCount(innerArr) {
+                        var e3: CGPDFObjectRef?
+                        if CGPDFArrayGetObject(innerArr, j, &e3), let e3, let w = legacyNumberValue(e3) {
+                            widths[startCid + j] = w
+                        }
+                    }
+                    i += 2
+                    continue
+                }
+                guard let stopVal = legacyNumberValue(nextEl), i + 2 < count else { i += 1; continue }
+                let stopCid = Int(stopVal)
+                var w3: CGPDFObjectRef?
+                if CGPDFArrayGetObject(wArr, i + 2, &w3), let w3, let w = legacyNumberValue(w3), stopCid >= startCid {
+                    for c in startCid...stopCid { widths[c] = w }
+                }
+                i += 3
+            }
+            if !widths.isEmpty { box.map[baseKey] = widths }
+        }, Unmanaged.passUnretained(box).toOpaque())
+        return box.map
     }
 
     // MARK: - Matching words to fonts
@@ -303,32 +366,23 @@ final class LegacyScanState {
     /// Font resource name → embedded font name ("F6" → "YUTWIP+Bwhebb"),
     /// read from the page's font dictionary.
     var fontNames: [String: String] = [:]
+    var fontWidths: [String: [Int: CGFloat]] = [:]
     var textMatrix = CGAffineTransform.identity
     var ctm = CGAffineTransform.identity
     var stack: [CGAffineTransform] = []
     var leading: CGFloat = 0
     var display = CGAffineTransform.identity
     var fragments: [PDFLegacyFonts.Fragment] = []
-    /// Width already drawn on the current text line, in text space. Many
-    /// producers draw a whole line as one `BT` with several `TJ` strings —
-    /// one per style segment — and position each with the line's `Tm`, so
-    /// every fragment would otherwise start at the line's left edge and
-    /// mid-line style boundaries would be invisible to the word join.
     var drawnWidth: CGFloat = 0
     /// The font size last set by `Tf`, for advance estimates.
     var fontSize: CGFloat = 11
-    /// Role of the enclosing marked-content sequence (`BDC`/`BMC` … `EMC`),
-    /// ISO 32000-2 §14.8.2. Nested sequences resolve to the outermost
-    /// pagination role.
+    var horizontalScale: CGFloat = 100
+    var charSpacing: CGFloat = 0
     var artifact: String? = nil
-    /// Stack of enclosing roles, because artifacts nest (sop.pdf nests a
-    /// plain `BDC … EMC` inside the Header sequence).
     var artifactStack: [String?] = []
 
     func place(_ text: String) {
         guard !text.isEmpty, !font.isEmpty else { return }
-        // Text is drawn at Tm's origin, rotated and scaled by Tm's linear
-        // part, then mapped by the graphics state and display transforms.
         var linear = textMatrix
         linear.tx = 0
         linear.ty = 0
@@ -337,10 +391,40 @@ final class LegacyScanState {
             .applying(ctm)
             .applying(display)
         let scale = sqrt(abs(ctm.a * ctm.d - ctm.b * ctm.c))
-        // Identity-H and other two-byte encodings deliver two latin-1 chars
-        // per glyph; halve the count so the width estimates glyphs.
-        let glyphCount = max(1, text.count / 2)
-        let width = CGFloat(glyphCount) * fontSize * 0.5 * scale
+        let base = PDFLegacyFonts.baseName(font)
+        let hScale = horizontalScale / 100.0
+        let width: CGFloat
+        if let widths = fontWidths[base], !widths.isEmpty {
+            // Two-byte CID stream: each pair of latin-1 bytes is a big-endian CID.
+            let bytes = Array(text.utf8)
+            var sum: CGFloat = 0
+            var glyphCount = 0
+            var i = 0
+            while i < bytes.count {
+                if i + 1 < bytes.count {
+                    let cid = (Int(bytes[i]) << 8) | Int(bytes[i + 1])
+                    sum += (widths[cid] ?? 500) / 1000.0 * fontSize
+                    i += 2
+                } else {
+                    sum += 0.5 * fontSize
+                    i += 1
+                }
+                glyphCount += 1
+            }
+            sum += charSpacing * CGFloat(glyphCount)
+            width = max(1, sum * hScale * scale)
+        } else {
+            let isBold = base.contains("bold") || base.contains("-bd") || base.contains("black")
+            let table = isBold ? helveticaBoldWidths : helveticaRegularWidths
+            var sum: CGFloat = 0
+            for scalar in text.unicodeScalars {
+                let code = Int(scalar.value)
+                let w = code < 256 ? (table[code] ?? 556) : 556
+                sum += w / 1000.0 * fontSize
+            }
+            if base.contains("black") { sum *= 1.05 }
+            width = max(1, (sum + charSpacing * CGFloat(text.unicodeScalars.count)) * hScale * scale)
+        }
         var start = origin
         if drawnWidth > 0 {
             // Advance the segment start along the line's direction. Lines
@@ -431,6 +515,16 @@ private func legacyOpFont(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPo
     // The resource name identifies the font within the page; the dictionary
     // maps it to the embedded font, which is what names the encoding.
     state.font = state.fontNames[resource] ?? resource
+}
+
+private func legacyOpHScale(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
+    guard let state = legacyState(info) else { return }
+    state.horizontalScale = legacyPopNumber(scanner) ?? state.horizontalScale
+}
+
+private func legacyOpCharSpacing(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
+    guard let state = legacyState(info) else { return }
+    state.charSpacing = legacyPopNumber(scanner) ?? state.charSpacing
 }
 
 private func legacyOpTextMatrix(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
@@ -528,9 +622,42 @@ private func legacyOpBeginMarkedProperties(_ scanner: CGPDFScannerRef, _ info: U
     switch subtypeName.map(String.init) {
     case "Header": state.artifact = "header"
     case "Footer": state.artifact = "footer"
+    case "Pagination": state.artifact = "pagination"
     default: break
     }
 }
+
+private let helveticaRegularWidths: [Int: CGFloat] = [
+    32: 278, 33: 278, 34: 355, 35: 556, 36: 556, 37: 889, 38: 667, 39: 191,
+    40: 333, 41: 333, 42: 389, 43: 584, 44: 278, 45: 333, 46: 278, 47: 278,
+    48: 556, 49: 556, 50: 556, 51: 556, 52: 556, 53: 556, 54: 556, 55: 556,
+    56: 556, 57: 556, 58: 278, 59: 278, 60: 584, 61: 584, 62: 584, 63: 556,
+    64: 1015, 65: 667, 66: 667, 67: 722, 68: 722, 69: 667, 70: 611, 71: 778,
+    72: 722, 73: 278, 74: 500, 75: 667, 76: 556, 77: 833, 78: 722, 79: 778,
+    80: 667, 81: 778, 82: 722, 83: 667, 84: 611, 85: 722, 86: 667, 87: 944,
+    88: 667, 89: 667, 90: 611, 91: 278, 92: 278, 93: 278, 94: 469, 95: 556,
+    96: 333, 97: 556, 98: 556, 99: 500, 100: 556, 101: 556, 102: 278,
+    103: 556, 104: 556, 105: 222, 106: 222, 107: 500, 108: 222, 109: 833,
+    110: 556, 111: 556, 112: 556, 113: 556, 114: 333, 115: 500, 116: 278,
+    117: 556, 118: 500, 119: 722, 120: 500, 121: 500, 122: 500, 123: 334,
+    124: 260, 125: 334, 126: 584,
+]
+
+private let helveticaBoldWidths: [Int: CGFloat] = [
+    32: 278, 33: 333, 34: 474, 35: 556, 36: 556, 37: 889, 38: 722, 39: 238,
+    40: 333, 41: 333, 42: 389, 43: 584, 44: 278, 45: 333, 46: 278, 47: 278,
+    48: 556, 49: 556, 50: 556, 51: 556, 52: 556, 53: 556, 54: 556, 55: 556,
+    56: 556, 57: 556, 58: 333, 59: 333, 60: 584, 61: 584, 62: 584, 63: 611,
+    64: 975, 65: 722, 66: 722, 67: 722, 68: 722, 69: 667, 70: 611, 71: 778,
+    72: 722, 73: 278, 74: 556, 75: 722, 76: 611, 77: 833, 78: 722, 79: 778,
+    80: 667, 81: 778, 82: 722, 83: 667, 84: 611, 85: 722, 86: 667, 87: 944,
+    88: 667, 89: 667, 90: 611, 91: 333, 92: 278, 93: 333, 94: 584, 95: 556,
+    96: 333, 97: 556, 98: 611, 99: 556, 100: 611, 101: 556, 102: 333,
+    103: 611, 104: 611, 105: 278, 106: 278, 107: 556, 108: 278, 109: 889,
+    110: 611, 111: 611, 112: 611, 113: 611, 114: 389, 115: 556, 116: 333,
+    117: 611, 118: 556, 119: 778, 120: 556, 121: 556, 122: 500, 123: 389,
+    124: 280, 125: 389, 126: 584,
+]
 
 private func legacyOpBeginMarkedTag(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
     guard let state = legacyState(info) else { return }
