@@ -77,7 +77,8 @@ enum PDFLayoutAnalyzer {
         -> (header: PDFMarginText?, footer: PDFMarginText?, pageNumbers: Bool, numberingIncludesTotal: Bool)? {
         struct RowKey: Hashable { var place: String; var key: String }
         struct Row { var pages: Set<Int> = []; var texts: Set<String> = []
-                     var boldChars = 0; var totalChars = 0; var top: CGFloat = 0 }
+                     var boldChars = 0; var totalChars = 0; var top: CGFloat = 0
+                     var sizeSum: CGFloat = 0; var sizeCount = 0 }
         var rows: [RowKey: Row] = [:]
         var ofTotalPages = 0
         var bareNumberPages = 0
@@ -132,6 +133,8 @@ enum PDFLayoutAnalyzer {
                     entry.boldChars += row.filter(\.isBold).map { $0.text.count }.reduce(0, +)
                     entry.totalChars += max(row.map { $0.text.count }.reduce(0, +), 1)
                     entry.top = max(entry.top, midY)
+                    let rowSize = row.map(\.fontSize).reduce(0, +) / CGFloat(max(row.count, 1))
+                    if rowSize > 0 { entry.sizeSum += rowSize; entry.sizeCount += 1 }
                     rows[entryKey] = entry
                 }
             }
@@ -147,12 +150,17 @@ enum PDFLayoutAnalyzer {
             let stable = rows.filter { $0.key.place == place && $0.value.pages.count >= threshold && $0.value.texts.count == 1 }
             guard !stable.isEmpty else { return nil }
             let ordered = stable.values.sorted { $0.top > $1.top }
-            let text = ordered.map { $0.texts.first ?? "" }.joined(separator: " ")
-                .trimmingCharacters(in: .whitespaces)
-            guard !text.isEmpty else { return nil }
+            let marginLines: [PDFMarginLine] = ordered.compactMap { row in
+                guard let lineText = row.texts.first, !lineText.isEmpty else { return nil }
+                let lineBold = row.totalChars > 0 && row.boldChars * 2 >= row.totalChars
+                let lineSize = row.sizeCount > 0 ? (row.sizeSum / CGFloat(row.sizeCount) * 2).rounded() / 2 : nil
+                return PDFMarginLine(text: lineText, isBold: lineBold, fontSize: lineSize)
+            }
+            guard !marginLines.isEmpty else { return nil }
+            let text = marginLines.map(\.text).joined(separator: "\n")
             let boldChars = ordered.reduce(0) { $0 + $1.boldChars }
             let totalChars = ordered.reduce(0) { $0 + $1.totalChars }
-            return PDFMarginText(text: text, isBold: totalChars > 0 && boldChars * 2 >= totalChars)
+            return PDFMarginText(text: text, isBold: totalChars > 0 && boldChars * 2 >= totalChars, lines: marginLines)
         }
         let ofTotal = ofTotalPages >= threshold && ofTotalKeys.count == 1
         let bare = bareNumberPages >= threshold

@@ -275,6 +275,12 @@ struct PDFImporter: Sendable {
     private func writeCrops(_ document: inout PDFImportedDocument, pdf: PDFDocument, warnings: inout [String]) throws {
         removeStaleCrops()
         var created = false
+        extractHeaderLogo(&document, pdf: pdf, created: &created)
+        if let header = document.runningHeader {
+            // Keep body-band figures out of header-logo detection: only
+            // top-band repeating figures (minY >= 78% of page height) qualify.
+            _ = header
+        }
         for p in document.pages.indices {
             // Writing a page's figures is slow enough to notice on a long
             // book, so Cancel is honoured between pages.
@@ -324,6 +330,65 @@ struct PDFImporter: Sendable {
         }
     }
 
+    /// Detects a figure that repeats at the same position in the top margin
+    /// band across multiple pages (a running header logo), crops it once as
+    /// `header-logo.png`, sets `document.runningHeaderLogo`, and removes the
+    /// duplicate figure blocks from each page.
+    private func extractHeaderLogo(_ document: inout PDFImportedDocument, pdf: PDFDocument, created: inout Bool) {
+        guard options.extractFigures, document.pages.count >= 2 else { return }
+        var candidates: [(page: Int, block: Int, rect: CGRect)] = []
+        for p in document.pages.indices {
+            let pageSize = document.pages[p].size
+            guard pageSize.height > 0 else { continue }
+            for b in document.pages[p].blocks.indices {
+                let block = document.pages[p].blocks[b]
+                guard block.kind == .figure, block.rect.minY >= pageSize.height * 0.78 else { continue }
+                candidates.append((p, b, block.rect))
+            }
+        }
+        guard candidates.count >= 2 else { return }
+        // Group candidates with matching rect (within 12pt).
+        var clusters: [[(page: Int, block: Int, rect: CGRect)]] = []
+        for cand in candidates {
+            if let idx = clusters.firstIndex(where: { group in
+                let r = group[0].rect
+                return abs(r.minX - cand.rect.minX) < 12 && abs(r.minY - cand.rect.minY) < 12
+                    && abs(r.width - cand.rect.width) < 12 && abs(r.height - cand.rect.height) < 12
+            }) {
+                clusters[idx].append(cand)
+            } else {
+                clusters.append([cand])
+            }
+        }
+        let threshold = max(2, (document.pages.count + 1) / 2)
+        guard let winner = clusters.filter({ Set($0.map(\.page)).count >= threshold })
+            .max(by: { $0.count < $1.count }),
+              let first = winner.first,
+              let pdfPage = pdf.page(at: document.pages[first.page].index) else { return }
+        let padded = first.rect.insetBy(dx: -1.5, dy: -1.5)
+            .intersection(CGRect(origin: .zero, size: document.pages[first.page].size))
+        guard !padded.isNull,
+              let image = autoreleasepool(invoking: { PDFPageExtractor.render(pdfPage, scale: options.cropScale, region: padded) })
+        else { return }
+        do {
+            if !created {
+                try FileManager.default.createDirectory(at: assetsDirectory, withIntermediateDirectories: true)
+                created = true
+            }
+            let name = "header-logo.png"
+            try PDFPageExtractor.writePNG(image, to: assetsDirectory.appendingPathComponent(name))
+            document.runningHeaderLogo = "\(assetsFolderName)/\(name)"
+            // Remove the duplicate logo figures from every page.
+            let toRemove = Dictionary(grouping: winner, by: \.page).mapValues { Set($0.map(\.block)) }
+            for (p, blockSet) in toRemove {
+                document.pages[p].blocks = document.pages[p].blocks.enumerated()
+                    .filter { !blockSet.contains($0.offset) }.map(\.element)
+            }
+        } catch {
+            // If logo crop fails, leave the figure blocks intact.
+        }
+    }
+
     // MARK: - AI
 
     private enum AIJob: Sendable {
@@ -343,6 +408,11 @@ struct PDFImporter: Sendable {
     private func applyAI(_ document: inout PDFImportedDocument, pdf: PDFDocument, target: PDFImportAI.Target,
                          progress: Progress, warnings: inout [String]) async throws {
         var jobs: [AIJob] = []
+        if let header = document.runningHeader {
+            // Keep body-band figures out of header-logo detection: only
+            // top-band repeating figures (minY >= 78% of page height) qualify.
+            _ = header
+        }
         for p in document.pages.indices {
             // Rendering every formula and table can take a while on a long
             // book, so Cancel must be able to stop it here too.

@@ -158,4 +158,23 @@ final class PDFImportStyleTests: XCTestCase {
         let furniture = PDFLayoutAnalyzer.pageFurniture(pages: pages, pageSizes: sizes)
         XCTAssertNil(furniture.header)
     }
+
+    func testMultiLineHeaderAndLogoRenderInPageSetup() {
+        var doc = PDFImportedDocument(sourceName: "test.pdf")
+        doc.pages = [PDFImportedPage(index: 0, size: CGSize(width: 595.28, height: 841.89))]
+        doc.bodyFontSize = 11
+        doc.runningHeader = PDFMarginText(
+            text: "Standard Operating Procedure\nDocument ID: SOP-001",
+            isBold: true,
+            lines: [
+                PDFMarginLine(text: "Standard Operating Procedure", isBold: true, fontSize: 16),
+                PDFMarginLine(text: "Document ID: SOP-001", isBold: false, fontSize: 11),
+            ]
+        )
+        doc.runningHeaderLogo = "test-assets/header-logo.png"
+        let setup = PDFImportEmitter.pageSetup(doc)
+        XCTAssertTrue(setup.contains("header-logo.png"), setup)
+        XCTAssertTrue(setup.contains("#text(size: 16pt)[*Standard Operating Procedure*]"), setup)
+        XCTAssertTrue(setup.contains("Document ID: SOP-001"), setup)
+    }
 }

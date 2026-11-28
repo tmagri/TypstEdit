@@ -12,10 +12,24 @@ import CoreGraphics
 ///
 /// All geometry is in *display space*: PDF points, origin bottom-left of the
 /// page's crop box, with page rotation already applied, so "up" is up.
+/// One line of margin furniture with its own weight and optional size.
+struct PDFMarginLine: Sendable, Equatable, Codable {
+    var text: String
+    var isBold: Bool
+    var fontSize: CGFloat? = nil
+}
+
 /// Margin furniture text (running head or footer) with its weight.
 struct PDFMarginText: Sendable, Equatable, Codable {
     var text: String
     var isBold: Bool
+    var lines: [PDFMarginLine]? = nil
+
+    init(text: String, isBold: Bool, lines: [PDFMarginLine]? = nil) {
+        self.text = text
+        self.isBold = isBold
+        self.lines = lines
+    }
 }
 
 struct PDFImportedDocument: Sendable, Equatable, Codable {
@@ -26,6 +40,8 @@ struct PDFImportedDocument: Sendable, Equatable, Codable {
     /// Text repeating in the top margin band on most pages (running head).
     /// `nil` when no stable head was found.
     var runningHeader: PDFMarginText? = nil
+    /// Relative path to a repeating header logo image, if detected.
+    var runningHeaderLogo: String? = nil
     /// Text repeating in the bottom margin band on most pages (footer).
     var runningFooter: PDFMarginText? = nil
     /// Bare page numbers were found in the margin bands.

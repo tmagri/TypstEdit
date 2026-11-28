@@ -254,7 +254,14 @@ enum PDFImportEmitter {
         // custom footer and Typst's `numbering` would clash, so numbers are
         // only requested when there is no footer text to emit.
         if let header = document.runningHeader {
-            furniture += ", header: [\(escapeMarkup(header.text, atLineStart: false))]"
+            let rendered = renderMargin(header, bodyFontSize: document.bodyFontSize)
+            if let logo = document.runningHeaderLogo {
+                furniture += ", header: grid(columns: (auto, 1fr), column-gutter: 8pt, align: horizon, image(\"\(escapeString(logo))\", height: 24pt), [\(rendered)])"
+            } else {
+                furniture += ", header: [\(rendered)]"
+            }
+        } else if let logo = document.runningHeaderLogo {
+            furniture += ", header: image(\"\(escapeString(logo))\", height: 24pt)"
         }
         // "Page N of M" margins become a live page counter (each page must
         // show its own number). Counter access needs `context`, so the
@@ -264,13 +271,13 @@ enum PDFImportEmitter {
         if document.pageNumberingIncludesTotal == true {
             let counter = "#counter(page).display() of #counter(page).final().first()"
             if let footer = document.runningFooter {
-                let text = escapeMarkup(footer.text, atLineStart: false)
-                furniture += ", footer: context align(center)[\(text) — Page \(counter)]"
+                let text = renderMargin(footer, bodyFontSize: document.bodyFontSize)
+                furniture += ", footer: context align(center)[\(text) \\ Page \(counter)]"
             } else {
                 furniture += ", footer: context align(center)[Page \(counter)]"
             }
         } else if let footer = document.runningFooter {
-            furniture += ", footer: [\(escapeMarkup(footer.text, atLineStart: false))]"
+            furniture += ", footer: [\(renderMargin(footer, bodyFontSize: document.bodyFontSize))]"
         } else if document.hasPageNumbers {
             furniture += ", numbering: \"1\""
         }
@@ -278,6 +285,25 @@ enum PDFImportEmitter {
             return "#set page(paper: \"\(paper.0)\"\(flipped)\(furniture))"
         }
         return "#set page(width: \(formatPoints(size.width)), height: \(formatPoints(size.height))\(furniture))"
+    }
+
+    private static func renderMargin(_ margin: PDFMarginText, bodyFontSize: CGFloat) -> String {
+        let lines: [PDFMarginLine]
+        if let explicit = margin.lines, !explicit.isEmpty {
+            lines = explicit
+        } else {
+            lines = margin.text.components(separatedBy: "\n").map {
+                PDFMarginLine(text: $0, isBold: margin.isBold, fontSize: nil)
+            }
+        }
+        return lines.map { line -> String in
+            let escaped = escapeMarkup(line.text, atLineStart: false)
+            var out = line.isBold ? "*\(escaped)*" : escaped
+            if let sz = line.fontSize, sz > 0, abs(sz - bodyFontSize) >= 1.5 {
+                out = "#text(size: \(formatPoints(sz)))[\(out)]"
+            }
+            return out
+        }.joined(separator: " \\\n")
     }
 
     /// Width of the text block, estimated from where text actually sits.
