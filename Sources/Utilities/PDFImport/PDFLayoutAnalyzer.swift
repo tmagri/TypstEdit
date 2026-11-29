@@ -1056,7 +1056,7 @@ enum PDFLayoutAnalyzer {
     // MARK: - Paragraphs, Headings, Lists, Formulas
 
     private enum LineRole: Equatable {
-        case heading, formula, listStart, body
+        case heading, formula, listStart, body, code
     }
 
     static func textBlocks(from lines: [Line], bodyFontSize: CGFloat, headingSizeFactor: CGFloat = 1.15) -> [PDFImportedBlock] {
@@ -1126,6 +1126,11 @@ enum PDFLayoutAnalyzer {
         let sizesReliable = sizeFactor <= 1.2
         let text = line.text.trimmingCharacters(in: .whitespaces)
         if isFormulaLine(line) { return .formula }
+        // A run of lines in a typewriter font is a code sample (see
+        // `isCodeLine`): the font is the signal, the way a relation is for
+        // a formula. Checked before the heading rules, which would
+        // otherwise keep ALL-CAPS code ("GET /orders") as a heading.
+        if isCodeLine(line) { return .code }
         // "Table 1: …" is a caption even when it is bold or set larger.
         if isCaption(text) { return .body }
         if line.isTitle { return .heading }
@@ -1159,6 +1164,20 @@ enum PDFLayoutAnalyzer {
         if line.mathScore >= 0.6 { return true }
         let hasRelation = text.range(of: #"[=<>≤≥≈≠∝∈⊂→]"#, options: .regularExpression) != nil
         return line.mathScore >= 0.35 && hasRelation
+    }
+
+    /// A line of a code sample: mostly a typewriter font.
+    ///
+    /// The test is on the line's own runs, so a paragraph with an inline
+    /// filename does not qualify — the surrounding prose outweighs it.
+    static func isCodeLine(_ line: Line) -> Bool {
+        guard !line.runs.isEmpty, !line.text.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+        let total = line.runs.reduce(0) { $0 + max($1.text.count, 1) }
+        guard total > 0 else { return false }
+        let mono = line.runs.reduce(0) {
+            $1.isMonospace ? $0 + max($1.text.count, 1) : $0
+        }
+        return Double(mono) / Double(total) >= 0.8
     }
 
     /// A short line set in capitals ("BIBLIOGRAPHY", "TERMS OF PAYMENT"):
@@ -1214,6 +1233,12 @@ enum PDFLayoutAnalyzer {
         switch currentRole {
         case .formula:
             return role == .formula && gap < size * 1.2
+        case .code:
+            // A sample keeps its column and its size; samples use extra
+            // leading, and ragged gaps where a blank line was skipped.
+            return role == .code && abs(next.fontSize - previous.fontSize) < 1.5
+                && next.rect.minX < previous.rect.minX + size * 4
+                && gap < size * 3.5
         case .heading:
             return role == .heading && lineCount < 3 && abs(next.fontSize - previous.fontSize) < 0.8
                 && previous.isBold == next.isBold && gap < size * 0.9
@@ -1292,11 +1317,58 @@ enum PDFLayoutAnalyzer {
         }
     }
 
+    /// One code sample from its lines: line breaks and indentation are
+    /// rebuilt from the runs' rectangles, so the sample keeps its layout
+    /// without a frame to lean on (the lattice's framed code path).
+    ///
+    /// Every line here already passed `isCodeLine`, so the runs are the
+    /// sample's own text.
+    private static func codeBlock(from lines: [Line], rect: CGRect) -> PDFImportedBlock {
+        let runs = lines.flatMap(\.runs)
+        let size = runs.map(\.fontSize).sorted()[runs.count / 2]
+        let charWidth = max(size * 0.6, 1)
+        let left = runs.map(\.rect.minX).min() ?? rect.minX
+
+        var out: [String] = []
+        var previousMidY: CGFloat?
+        // A gap a line's worth taller than the sample's pitch was a blank
+        // line in the listing. Fewer than three gaps is no evidence about
+        // the pitch, so the font's own line height stands in.
+        let known = zip(lines, lines.dropFirst()).map { $0.rect.midY - $1.rect.midY }.filter { $0 > 0 }
+        let pitch = known.count >= 3 ? median(known)! : size * 1.3
+        for line in lines {
+            if let previousMidY, previousMidY - line.rect.midY > pitch * 1.8 { out.append("") }
+            previousMidY = line.rect.midY
+            guard let first = line.runs.first else { continue }
+            var text = String(repeating: " ", count: max(0, Int((first.rect.minX - left) / charWidth + 0.5)))
+            var end: CGFloat?
+            for run in line.runs {
+                let trimmed = run.text.trimmingCharacters(in: .whitespaces)
+                guard !trimmed.isEmpty else { continue }
+                if let end {
+                    text += String(repeating: " ", count: min(8, max(1, Int((run.rect.minX - end) / charWidth + 0.5))))
+                }
+                text += trimmed
+                end = run.rect.maxX
+            }
+            let trimmed = text.trimmingCharacters(in: .whitespaces)
+            out.append(trimmed.isEmpty ? "" : text)
+        }
+        let body = out.joined(separator: "\n")
+        let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isJSON = trimmedBody.hasPrefix("{") || trimmedBody.hasPrefix("[")
+        var block = PDFImportedBlock(kind: .code(language: isJSON ? "json" : nil), rect: rect, content: .text(body))
+        block.fontSize = (size * 2).rounded() / 2
+        return block
+    }
+
     private static func makeBlock(_ lines: [Line], role: LineRole) -> PDFImportedBlock {
         var block = makeBlockContent(lines, role: role)
         let size = lines.reduce(0) { $0 + $1.fontSize } / CGFloat(lines.count)
         block.fontSize = (size * 2).rounded() / 2
-        block.spans = styledSpans(from: lines)
+        // Code is emitted from its own raw text; styled spans would only
+        // fight the rebuilt indentation.
+        if role != .code { block.spans = styledSpans(from: lines) }
         return block
     }
 
@@ -1401,6 +1473,8 @@ enum PDFLayoutAnalyzer {
         case .formula:
             let source = lines.map(\.text).joined(separator: "\n")
             return PDFImportedBlock(kind: .formula, rect: rect, content: .formula(PDFFormula(sourceText: source)))
+        case .code:
+            return codeBlock(from: lines, rect: rect)
         case .listStart:
             let marker = listMarker(in: text)
             // A long lettered or numbered "item" is a labelled subsection

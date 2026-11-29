@@ -14,6 +14,14 @@ final class PDFImportTests: XCTestCase {
                    fontSize: size, isBold: bold)
     }
 
+    /// A run set in a typewriter font, one character per 0.6 em like real
+    /// monospace, so code tests can compute the indentation.
+    private func mono(_ text: String, x: CGFloat, y: CGFloat, size: CGFloat = 9) -> PDFTextRun {
+        var run = run(text, x: x, y: y, width: CGFloat(text.count) * size * 0.6, size: size)
+        run.isMonospace = true
+        return run
+    }
+
     // MARK: - Line joining
 
     func testSoftHyphenJoinsWithoutSpace() {
@@ -159,6 +167,85 @@ final class PDFImportTests: XCTestCase {
         }
         XCTAssertEqual(block.kind, .code(language: "json"))
         XCTAssertEqual(text, "{\n    \"code\": \"A2\",\n}")
+    }
+
+    // MARK: - Code from the monospace font
+
+    /// Consecutive lines in a typewriter font become one fenced code block,
+    /// with the indentation rebuilt from where each line starts.
+    func testMonospaceLinesBecomeACodeBlock() {
+        let lines = [
+            PDFLayoutAnalyzer.Line(text: "func greet(name string) {", rect: CGRect(x: 100, y: 700, width: 140, height: 11),
+                                   fontSize: 9, isBold: false, mathScore: 0, isTitle: false,
+                                   runs: [mono("func greet(name string) {", x: 100, y: 700)]),
+            PDFLayoutAnalyzer.Line(text: "return \"hello \" + name", rect: CGRect(x: 110, y: 686, width: 120, height: 11),
+                                   fontSize: 9, isBold: false, mathScore: 0, isTitle: false,
+                                   runs: [mono("return \"hello \" + name", x: 110, y: 686)]),
+            PDFLayoutAnalyzer.Line(text: "}", rect: CGRect(x: 100, y: 672, width: 6, height: 11),
+                                   fontSize: 9, isBold: false, mathScore: 0, isTitle: false,
+                                   runs: [mono("}", x: 100, y: 672)]),
+            // Prose after the sample: set apart by a paragraph gap.
+            PDFLayoutAnalyzer.Line(text: "The function above returns a greeting.", rect: CGRect(x: 100, y: 640, width: 180, height: 11),
+                                   fontSize: 10, isBold: false, mathScore: 0, isTitle: false,
+                                   runs: [run("The function above returns a greeting.", x: 100, y: 640)]),
+        ]
+        let blocks = PDFLayoutAnalyzer.textBlocks(from: lines, bodyFontSize: 10)
+        guard let code = blocks.first, case .code(let language) = code.kind, case .text(let text) = code.content else {
+            return XCTFail("expected a code block: \(blocks)")
+        }
+        XCTAssertNil(language)
+        XCTAssertEqual(text, "func greet(name string) {\n  return \"hello \" + name\n}")
+        XCTAssertEqual(blocks.count, 2, "\(blocks)")
+        XCTAssertEqual(blocks.last?.kind, .paragraph)
+    }
+
+    /// An ALL-CAPS code line ("GET /orders") is code, not a capitals heading,
+    /// because the font is the stronger signal.
+    func testMonospaceCapsLineIsCodeNotHeading() {
+        let lines = [
+            PDFLayoutAnalyzer.Line(text: "GET /orders HTTP/1.1", rect: CGRect(x: 100, y: 700, width: 110, height: 10),
+                                   fontSize: 9, isBold: false, mathScore: 0, isTitle: false,
+                                   runs: [mono("GET /orders HTTP/1.1", x: 100, y: 700)]),
+            PDFLayoutAnalyzer.Line(text: "Host: example.com", rect: CGRect(x: 100, y: 686, width: 90, height: 10),
+                                   fontSize: 9, isBold: false, mathScore: 0, isTitle: false,
+                                   runs: [mono("Host: example.com", x: 100, y: 686)]),
+        ]
+        let blocks = PDFLayoutAnalyzer.textBlocks(from: lines, bodyFontSize: 10)
+        XCTAssertEqual(blocks.count, 1, "\(blocks)")
+        XCTAssertEqual(blocks.first?.kind, .code(language: nil))
+    }
+
+    /// Prose with one inline monospace word stays prose: the mono fraction
+    /// is far below the line's threshold.
+    func testInlineMonospaceWordDoesNotMakeCode() {
+        let lines = [
+            PDFLayoutAnalyzer.Line(text: "Edit the config.yml file to change the settings.",
+                                   rect: CGRect(x: 100, y: 700, width: 220, height: 11),
+                                   fontSize: 10, isBold: false, mathScore: 0, isTitle: false,
+                                   runs: [run("Edit the ", x: 100, y: 700, size: 10),
+                                          mono("config.yml", x: 152, y: 700),
+                                          run(" file to change the settings.", x: 212, y: 700, size: 10)]),
+        ]
+        let blocks = PDFLayoutAnalyzer.textBlocks(from: lines, bodyFontSize: 10)
+        XCTAssertEqual(blocks.count, 1, "\(blocks)")
+        XCTAssertEqual(blocks.first?.kind, .paragraph)
+    }
+
+    /// A listing's blank line survives as an empty line in the block.
+    func testMonospaceBlankLineSeparatingSamples() {
+        let lines = [
+            PDFLayoutAnalyzer.Line(text: "a = 1", rect: CGRect(x: 100, y: 700, width: 28, height: 11),
+                                   fontSize: 9, isBold: false, mathScore: 0, isTitle: false,
+                                   runs: [mono("a = 1", x: 100, y: 700)]),
+            PDFLayoutAnalyzer.Line(text: "b = 2", rect: CGRect(x: 100, y: 660, width: 28, height: 11),
+                                   fontSize: 9, isBold: false, mathScore: 0, isTitle: false,
+                                   runs: [mono("b = 2", x: 100, y: 660)]),
+        ]
+        let blocks = PDFLayoutAnalyzer.textBlocks(from: lines, bodyFontSize: 10)
+        guard let code = blocks.first, case .code = code.kind, case .text(let text) = code.content else {
+            return XCTFail("expected a code block: \(blocks)")
+        }
+        XCTAssertEqual(text, "a = 1\n\nb = 2")
     }
 
     func testTableContinuedOnNextPageWithoutLeadingColumn() {
@@ -436,6 +523,43 @@ final class PDFImportTests: XCTestCase {
         XCTAssertEqual(cellImage.row, 1, result.typst)
         XCTAssertEqual(cellImage.column, 1, result.typst)
         XCTAssertTrue(result.typst.contains("#image(\"\(relativePath)\""), result.typst)
+    }
+
+    /// End to end: lines set in Courier between prose paragraphs become one
+    /// fenced code block; the prose around them stays paragraphs.
+    func testImportOfDrawnPDFKeepsMonospaceSampleAsCode() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("PDFImportTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("sample.pdf")
+
+        var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+        guard let pdf = CGContext(url as CFURL, mediaBox: &box, nil) else { return XCTFail("no PDF context") }
+        pdf.beginPDFPage(nil)
+        func draw(_ string: String, x: CGFloat, y: CGFloat, size: CGFloat = 11,
+                  font name: String = "Helvetica") {
+            let font = CTFontCreateWithName(name as CFString, size, nil)
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: [.font: font]))
+            pdf.textPosition = CGPoint(x: x, y: y)
+            CTLineDraw(line, pdf)
+        }
+        draw("Installation", x: 72, y: 720, size: 16, font: "Helvetica-Bold")
+        draw("Run the command below to install the tool.", x: 72, y: 690)
+        draw("brew install typstedit", x: 72, y: 650, size: 10, font: "Courier")
+        draw("typstedit --version", x: 72, y: 634, size: 10, font: "Courier")
+        draw("The command prints the installed version.", x: 72, y: 600)
+        pdf.endPDFPage()
+        pdf.closePDF()
+
+        let result = try await PDFImporter(sourceURL: url, outputDirectory: folder, baseName: "sample").run()
+        let blocks = result.document.blocks
+        guard let code = blocks.first(where: { if case .code = $0.kind { return true } else { return false } }),
+              case .text(let text) = code.content else {
+            return XCTFail("no code block: \(result.typst)")
+        }
+        XCTAssertEqual(text, "brew install typstedit\ntypstedit --version", result.typst)
+        XCTAssertTrue(result.typst.contains("```\nbrew install typstedit\ntypstedit --version\n```"), result.typst)
+        XCTAssertEqual(blocks.filter { $0.kind == .paragraph }.count, 2, result.typst)
     }
 
     // MARK: - Safe PDFKit exception handling
