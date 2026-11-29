@@ -1236,4 +1236,44 @@ extension MarkdownConversionTests {
         XCTAssertFalse(out.contains("__"), out)
         XCTAssertTrue(out.contains("_*\\#help*_"), out)
     }
+
+    func testDoubleStarsInsideHybridTypstContentBlockConvertToTypstStrong() {
+        let source = """
+        #balanced-columns(2, gutter: 1.5em)[
+        _Sources: Mk, Mt — 43 verses._
+
+        **"Common hands"** (@v-1515):
+        - *Literal Reading:* *koinais chersin* — "with common (unwashed) hands".
+
+        - **What follows death: purgatory and the toll-houses** — The vigil at
+          the sealed tomb.
+        ]
+        """
+        let out = convert(source, isHybrid: true)
+        XCTAssertTrue(out.contains("*\"Common hands\"* (@v-1515):"), "Quoted bold in Typst content block must become Typst strong: \(out)")
+        XCTAssertTrue(out.contains("- *What follows death: purgatory and the toll-houses* — The vigil at"), "List bold in Typst content block must become Typst strong: \(out)")
+        XCTAssertFalse(out.contains("**"), "No double stars should remain in content block: \(out)")
+        XCTAssertEqual(convert(out, isHybrid: true), out, "Conversion must be idempotent")
+    }
+
+    func testDoubleStarsPreservedInCodeStringsRawMathCommentsAndEscapedWhenUnpaired() {
+        let source = """
+        #let sep = "**"
+        #block[
+        `a ** b` and $x ** y$
+        // ** line comment
+        /* ** block comment */
+        **unpaired
+        ]
+        Outside ** spaced ** text.
+        """
+        let out = convert(source, isHybrid: true)
+        XCTAssertTrue(out.contains(#"#let sep = "**""#), "String literal must stay verbatim: \(out)")
+        XCTAssertTrue(out.contains("`a ** b`"), "Inline raw span must stay verbatim: \(out)")
+        XCTAssertTrue(out.contains("$x ** y$"), "Math span must stay verbatim: \(out)")
+        XCTAssertTrue(out.contains("// ** line comment"), "Line comment must stay verbatim: \(out)")
+        XCTAssertTrue(out.contains("/* ** block comment */"), "Block comment must stay verbatim: \(out)")
+        XCTAssertTrue(out.contains("\\*\\*unpaired"), "Unpaired ** in content block must be escaped: \(out)")
+        XCTAssertTrue(out.contains("\\*\\* spaced \\*\\*"), "Unparsed ** outside Typst block must be escaped: \(out)")
+    }
 }

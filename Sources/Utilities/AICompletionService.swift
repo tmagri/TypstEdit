@@ -3145,6 +3145,40 @@ struct TypstMarkupVisitor: MarkupVisitor {
             out = Self.replace(AICompletionRegex.hybridHash, in: out, template: "\\\\#$1")
             out = Self.replace(AICompletionRegex.hybridStrayHash, in: out, template: "\\\\#")
         }
+        // Runs of 2+ unescaped `*` that cmark left as literal text always trigger
+        // `warning: no text within stars` in Typst; single `*` stays intact.
+        out = Self.escapeDoubleStars(in: out)
+        return out
+    }
+
+    private static func escapeDoubleStars(in s: String) -> String {
+        guard s.contains("**") else { return s }
+        let chars = Array(s)
+        var out = ""
+        out.reserveCapacity(chars.count + 4)
+        var i = 0
+        while i < chars.count {
+            if chars[i] == "\\", i + 1 < chars.count {
+                out.append(chars[i])
+                out.append(chars[i + 1])
+                i += 2
+                continue
+            }
+            if chars[i] == "*" {
+                var j = i
+                while j < chars.count, chars[j] == "*" { j += 1 }
+                let run = j - i
+                if run >= 2 {
+                    for _ in 0..<run { out.append("\\*") }
+                } else {
+                    out.append("*")
+                }
+                i = j
+                continue
+            }
+            out.append(chars[i])
+            i += 1
+        }
         return out
     }
 
@@ -3473,7 +3507,7 @@ extension AICompletionService {
         var typstRegions: [String] = []
         if isHybrid {
             let extracted = Self.extractTypstRegions(work, marker: markers.typst)
-            typstRegions = extracted.regions
+            typstRegions = extracted.regions.map { Self.convertMarkdownBoldInTypstContent($0) }
             if !typstRegions.isEmpty {
                 work = extracted.text
             }
@@ -3799,6 +3833,356 @@ extension AICompletionService {
         }
 
         return (lines.joined(separator: "\n"), regions)
+    }
+
+    private enum TypstRegionBracket {
+        case paren, brace, bracket
+    }
+
+    /// Converts Markdown `**bold**` to Typst `*bold*` (and escapes unpaired
+    /// `**` / `***+`) inside Typst content blocks (`[...]`) of a hybrid `.note`
+    /// region. Code mode (`(...)`, `{...}`), string literals (`"..."`),
+    /// comments (`//`, `/* */`), raw spans (`` `...` ``), math (`$...$`), and
+    /// backslash escapes are preserved verbatim.
+    nonisolated static func convertMarkdownBoldInTypstContent(_ region: String) -> String {
+        guard region.contains("**") else { return region }
+
+        let chars = Array(region)
+        let count = chars.count
+        var out = ""
+        out.reserveCapacity(count)
+
+        var stack: [TypstRegionBracket] = []
+        var inString = false
+        var blockCommentDepth = 0
+        var inLineComment = false
+        var inMath = false
+        var rawBacktickCount = 0
+        var closingDoubleStarIndices: Set<Int> = []
+
+        var i = 0
+        while i < count {
+            let ch = chars[i]
+
+            if inLineComment {
+                out.append(ch)
+                if ch == "\n" { inLineComment = false }
+                i += 1
+                continue
+            }
+
+            if rawBacktickCount > 0 {
+                if ch == "`" {
+                    var ticks = 0
+                    while i + ticks < count, chars[i + ticks] == "`" { ticks += 1 }
+                    for _ in 0..<ticks { out.append("`") }
+                    if ticks == rawBacktickCount {
+                        rawBacktickCount = 0
+                    }
+                    i += ticks
+                } else {
+                    out.append(ch)
+                    i += 1
+                }
+                continue
+            }
+
+            if blockCommentDepth > 0 {
+                if ch == "/", i + 1 < count, chars[i + 1] == "*" {
+                    out.append("/*")
+                    blockCommentDepth += 1
+                    i += 2
+                } else if ch == "*", i + 1 < count, chars[i + 1] == "/" {
+                    out.append("*/")
+                    blockCommentDepth -= 1
+                    i += 2
+                } else {
+                    out.append(ch)
+                    i += 1
+                }
+                continue
+            }
+
+            if inString {
+                out.append(ch)
+                if ch == "\\", i + 1 < count {
+                    out.append(chars[i + 1])
+                    i += 2
+                    continue
+                }
+                if ch == "\"" {
+                    inString = false
+                }
+                i += 1
+                continue
+            }
+
+            // Backslash escape (outside strings, comments, and raw spans).
+            if ch == "\\", i + 1 < count {
+                out.append(ch)
+                out.append(chars[i + 1])
+                i += 2
+                continue
+            }
+
+            // Comments: `//` (at line start or after whitespace) and `/* ... */`.
+            if ch == "/", i + 1 < count {
+                if chars[i + 1] == "/" {
+                    let isCommentStart = i == 0 || chars[i - 1] == "\n" || chars[i - 1] == " " || chars[i - 1] == "\t"
+                    if isCommentStart {
+                        out.append("//")
+                        inLineComment = true
+                        i += 2
+                        continue
+                    }
+                } else if chars[i + 1] == "*" {
+                    out.append("/*")
+                    blockCommentDepth = 1
+                    i += 2
+                    continue
+                }
+            }
+
+            // Raw / inline code spans (`` `...` ``).
+            if ch == "`" {
+                var ticks = 0
+                while i + ticks < count, chars[i + ticks] == "`" { ticks += 1 }
+                for _ in 0..<ticks { out.append("`") }
+                rawBacktickCount = ticks
+                i += ticks
+                continue
+            }
+
+            // Math mode (`$...$`).
+            if ch == "$" {
+                out.append(ch)
+                inMath.toggle()
+                i += 1
+                continue
+            }
+
+            if inMath {
+                out.append(ch)
+                i += 1
+                continue
+            }
+
+            let inContentMode = stack.last == .bracket
+
+            if !inContentMode {
+                // Code mode: track strings and all bracket types.
+                switch ch {
+                case "\"":
+                    inString = true
+                    out.append(ch)
+                case "(":
+                    stack.append(.paren)
+                    out.append(ch)
+                case "{":
+                    stack.append(.brace)
+                    out.append(ch)
+                case "[":
+                    stack.append(.bracket)
+                    out.append(ch)
+                case ")":
+                    if stack.last == .paren { stack.removeLast() }
+                    out.append(ch)
+                case "}":
+                    if stack.last == .brace { stack.removeLast() }
+                    out.append(ch)
+                case "]":
+                    if stack.last == .bracket { stack.removeLast() }
+                    out.append(ch)
+                default:
+                    out.append(ch)
+                }
+                i += 1
+                continue
+            }
+
+            // Content mode (`stack.last == .bracket`):
+            // `#` (or `#ident`) followed by `(`/`{`/`[` enters that delimiter.
+            if ch == "#" {
+                out.append(ch)
+                i += 1
+                while i < count {
+                    let c = chars[i]
+                    if c.isLetter || c.isNumber || c == "_" || c == "-" {
+                        out.append(c)
+                        i += 1
+                    } else if c == ".", i + 1 < count, chars[i + 1].isLetter || chars[i + 1] == "_" {
+                        out.append(c)
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                if i < count {
+                    if chars[i] == "(" {
+                        stack.append(.paren)
+                        out.append("(")
+                        i += 1
+                    } else if chars[i] == "{" {
+                        stack.append(.brace)
+                        out.append("{")
+                        i += 1
+                    } else if chars[i] == "[" {
+                        stack.append(.bracket)
+                        out.append("[")
+                        i += 1
+                    }
+                }
+                continue
+            }
+
+            if ch == "[" {
+                stack.append(.bracket)
+                out.append(ch)
+                i += 1
+                continue
+            }
+            if ch == "]" {
+                if stack.last == .bracket { stack.removeLast() }
+                out.append(ch)
+                i += 1
+                continue
+            }
+
+            if ch == "*" {
+                if closingDoubleStarIndices.contains(i) {
+                    out.append("*")
+                    i += 2
+                    continue
+                }
+                var starRun = 0
+                while i + starRun < count, chars[i + starRun] == "*" { starRun += 1 }
+                if starRun == 1 {
+                    out.append("*")
+                    i += 1
+                } else if starRun == 2, let closeIdx = findClosingDoubleStar(in: chars, from: i + 2) {
+                    closingDoubleStarIndices.insert(closeIdx)
+                    out.append("*")
+                    i += 2
+                } else {
+                    for _ in 0..<starRun { out.append("\\*") }
+                    i += starRun
+                }
+                continue
+            }
+
+            out.append(ch)
+            i += 1
+        }
+
+        return out
+    }
+
+    /// Searches forward from `start` within the current Typst content block
+    /// and paragraph for a matching closing `**` (run of exactly 2 stars).
+    private nonisolated static func findClosingDoubleStar(in chars: [Character], from start: Int) -> Int? {
+        let count = chars.count
+        var nestedBrackets = 0
+        var inMath = false
+        var rawTicks = 0
+        var blockCommentDepth = 0
+        var inLineComment = false
+        var i = start
+
+        while i < count {
+            let ch = chars[i]
+            if inLineComment {
+                if ch == "\n" { inLineComment = false }
+                i += 1
+                continue
+            }
+            if rawTicks > 0 {
+                if ch == "`" {
+                    var ticks = 0
+                    while i + ticks < count, chars[i + ticks] == "`" { ticks += 1 }
+                    if ticks == rawTicks { rawTicks = 0 }
+                    i += ticks
+                } else {
+                    i += 1
+                }
+                continue
+            }
+            if blockCommentDepth > 0 {
+                if ch == "/", i + 1 < count, chars[i + 1] == "*" {
+                    blockCommentDepth += 1
+                    i += 2
+                } else if ch == "*", i + 1 < count, chars[i + 1] == "/" {
+                    blockCommentDepth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+                continue
+            }
+            if ch == "\\", i + 1 < count {
+                i += 2
+                continue
+            }
+            if ch == "/", i + 1 < count {
+                if chars[i + 1] == "*" {
+                    blockCommentDepth = 1
+                    i += 2
+                    continue
+                } else if chars[i + 1] == "/",
+                          i == 0 || chars[i - 1] == "\n" || chars[i - 1] == " " || chars[i - 1] == "\t" {
+                    inLineComment = true
+                    i += 2
+                    continue
+                }
+            }
+            if ch == "`" {
+                var ticks = 0
+                while i + ticks < count, chars[i + ticks] == "`" { ticks += 1 }
+                rawTicks = ticks
+                i += ticks
+                continue
+            }
+            if ch == "$" {
+                inMath.toggle()
+                i += 1
+                continue
+            }
+            if inMath {
+                i += 1
+                continue
+            }
+            if ch == "[" {
+                nestedBrackets += 1
+                i += 1
+                continue
+            }
+            if ch == "]" {
+                if nestedBrackets == 0 { return nil }
+                nestedBrackets -= 1
+                i += 1
+                continue
+            }
+            // Stop at a blank line (paragraph boundary) at the same bracket depth.
+            if ch == "\n", nestedBrackets == 0 {
+                var k = i + 1
+                while k < count, chars[k] == " " || chars[k] == "\t" { k += 1 }
+                if k < count, chars[k] == "\n" {
+                    return nil
+                }
+                i += 1
+                continue
+            }
+            if ch == "*", nestedBrackets == 0 {
+                var starRun = 0
+                while i + starRun < count, chars[i + starRun] == "*" { starRun += 1 }
+                if starRun == 2, i > start {
+                    return i
+                }
+                i += starRun
+                continue
+            }
+            i += 1
+        }
+        return nil
     }
 
     nonisolated static func extractYouTubeID(from url: String) -> String? {
