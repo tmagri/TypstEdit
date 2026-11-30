@@ -33,9 +33,10 @@ enum PDFLegacyFonts {
         /// "header", "footer", or nil for ordinary body text. Producers
         /// tag running heads/footers/pagination as layout artifacts
         /// (`/Artifact <</Attached [/Top]/Type/Pagination/Subtype/Footer>>
-        /// BDC`), the authoritative furniture signal — the same markers a PDF exporter's DOCX
-        /// export consumes (sop.pdf: 117 markers; its header1/footer1.xml
-        /// carry exactly the marked rows).
+        /// BDC`), the authoritative furniture signal — the same markers
+        /// a PDF exporter consumes to tag furniture (sop.pdf: 117
+        /// markers; its header1/footer1.xml carry exactly the marked
+        /// rows).
         var artifact: String? = nil
     }
 

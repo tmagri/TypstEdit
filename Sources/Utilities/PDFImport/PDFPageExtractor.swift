@@ -162,9 +162,10 @@ enum PDFPageExtractor {
                         }
                     }
                     // Marked-content pagination role: the authoritative
-                    // header/footer tag from the content stream (the same
-                    // markers a PDF exporter consumes to tag furniture). The line-level
-                    // verdict wins: one marked fragment marks the line.
+                    // header/footer tag from the content stream — the same
+                    // markers a PDF exporter consumes to tag furniture.
+                    // The line-level verdict wins: one marked fragment
+                    // marks the line.
                     let artifact = lineArtifact ?? PDFLegacyFonts.artifactRole(
                         overX: rect.minX, width: rect.width, baseline: rect.midY,
                         tolerance: max(3, rect.height / 2), in: streamFonts)

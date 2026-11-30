@@ -61,10 +61,11 @@ enum PDFLayoutAnalyzer {
 
     /// Furniture read from the content stream's pagination artifacts —
     /// the authoritative signal (`/Artifact <</Type/Pagination/Subtype/
-    /// Header>> BDC … EMC`, ISO 32000-2 §14.8.2) — the same markers a PDF exporter's DOCX export
-    /// consumes exactly these markers (sop.pdf: 117; its header1/footer1
-    /// carry the marked rows verbatim, including the title line the band
-    /// heuristic cannot reach and "Page 8 of 8" numbers below the band).
+    /// Header>> BDC … EMC`, ISO 32000-2 §14.8.2), the same markers a
+    /// PDF exporter consumes to tag running heads and footers
+    /// (sop.pdf: 117; its header1/footer1 carry the marked rows
+    /// verbatim, including the title line the band heuristic cannot
+    /// reach and "Page 8 of 8" numbers below the band).
     /// The vote is per baseline row, not per page: producers mark the
     /// whole bottom region, so one-off content inside the mark (testdoc
     /// p1 draws the footnote there) must not poison the rows that repeat.
