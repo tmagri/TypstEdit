@@ -3319,13 +3319,44 @@ enum BlockingProcess {
 
     /// Waits for an already-running process while draining `pipes`
     /// concurrently. Safe for output of any size.
+    ///
+    /// When `timeout` is provided, the process is terminated (SIGTERM, then
+    /// SIGKILL if it does not exit promptly) and the returned status is
+    /// `-1` with a timeout note appended to the output.
     nonisolated static func run(
         _ process: Process,
         draining pipes: [FileHandle],
+        timeout: TimeInterval? = nil,
         on queue: DispatchQueue = DispatchQueue.global(qos: .userInitiated)
     ) -> Result {
         let readers = pipes.map { startDraining($0, on: queue) }
-        process.waitUntilExit()
+        if let timeout {
+            let deadline = Date().addingTimeInterval(timeout)
+            while process.isRunning {
+                let remaining = deadline.timeIntervalSince(Date())
+                if remaining <= 0 { break }
+                Thread.sleep(forTimeInterval: min(0.05, remaining))
+            }
+            if process.isRunning {
+                process.terminate()
+                let killDeadline = Date().addingTimeInterval(2)
+                while process.isRunning && Date() < killDeadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                if process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                    let killWaitDeadline = Date().addingTimeInterval(2)
+                    while process.isRunning && Date() < killWaitDeadline {
+                        Thread.sleep(forTimeInterval: 0.05)
+                    }
+                }
+                process.waitUntilExit() // reap
+                let output = readers.compactMap { String(data: $0(), encoding: .utf8) }.joined()
+                return Result(status: -1, output: output + "\n[timeout: process did not exit within \(Int(timeout))s and was terminated]")
+            }
+        } else {
+            process.waitUntilExit()
+        }
         let output = readers.compactMap { String(data: $0(), encoding: .utf8) }.joined()
         return Result(status: process.terminationStatus, output: output)
     }

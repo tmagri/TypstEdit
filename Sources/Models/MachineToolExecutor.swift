@@ -687,6 +687,12 @@ final class MachineToolExecutor: ObservableObject {
         }
 
         let sandboxed = shellSandboxEnabled && !bypassing
+        // Auto-approved, unreviewed runs are locked against privilege
+        // escalation: the auto-approve gate may pass a command, but an
+        // unreviewed command must not get a route to root. A bypassing run
+        // is the one exception (it is the mode where the human already said
+        // "let it run"), and it gets the askpass helper instead.
+        let lockElevation = !bypassing && willAutoApprove(kind)
         if background {
             // A backgrounded command is detached from this call entirely: the
             // tool returns a handle, and the model polls it with a normal
@@ -699,7 +705,8 @@ final class MachineToolExecutor: ObservableObject {
                 directory: workingDirectory,
                 environment: environment,
                 sandboxed: sandboxed,
-                scratchDir: scratchDir
+                scratchDir: scratchDir,
+                lockElevation: lockElevation
             )
         }
         let outcome = try await Self.runProcess(
@@ -708,8 +715,8 @@ final class MachineToolExecutor: ObservableObject {
             directory: workingDirectory,
             environment: environment,
             sandboxProfile: sandboxed
-                ? Self.sandboxProfile(writable: [Self.canonicalPath(scratchDir)])
-                : nil,
+                ? Self.sandboxProfile(writable: [Self.canonicalPath(scratchDir)], lockElevation: lockElevation)
+                : (lockElevation ? Self.elevationLockProfile : nil),
             timeoutSeconds: timeoutSeconds
         )
 
@@ -742,6 +749,8 @@ final class MachineToolExecutor: ObservableObject {
             result += "\nSandboxed run: network denied; writable scratch folder was \(scratchDir.path)."
         } else if bypassing {
             result += "\nBypass Permissions run: no sandbox, so the network and the whole disk were reachable."
+        } else if lockElevation {
+            result += "\nAuto-approved run: privilege escalation was blocked (setuid programs such as sudo, su and ps cannot run, and osascript, `open` and the authorization service are unavailable)."
         }
         let cap = 16_000
         return ToolOutputStore.clip(result, to: cap, label: "shell")
@@ -813,7 +822,8 @@ final class MachineToolExecutor: ObservableObject {
         directory: URL,
         environment: [String: String],
         sandboxed: Bool,
-        scratchDir: URL
+        scratchDir: URL,
+        lockElevation: Bool = false
     ) async throws -> String {
         let logDirectory = shellLogDirectory()
         try? FileManager.default.createDirectory(
@@ -833,8 +843,10 @@ final class MachineToolExecutor: ObservableObject {
         // job exactly as it wraps a foreground run.
         let inner: String
         if sandboxed, let sandboxExec = sandboxExecPath {
-            let profile = sandboxProfile(writable: [canonicalPath(scratchDir)])
+            let profile = sandboxProfile(writable: [canonicalPath(scratchDir)], lockElevation: lockElevation)
             inner = "\(sandboxExec) -p \(shellQuote(profile)) \(shell) -lc \(shellQuote(command))"
+        } else if lockElevation, let sandboxExec = sandboxExecPath {
+            inner = "\(sandboxExec) -p \(shellQuote(elevationLockProfile)) \(shell) -lc \(shellQuote(command))"
         } else {
             inner = "\(shell) -lc \(shellQuote(command))"
         }
@@ -1101,6 +1113,8 @@ final class MachineToolExecutor: ObservableObject {
     /// - `osascript` and LaunchServices (`open`) are denied, so the script
     ///   cannot ask Terminal to run `sudo` in a real terminal outside the
     ///   sandbox.
+    static let elevationLockProfile = "(version 1)\n(allow default)\n" + elevationLockRules
+
     static let elevationLockRules = """
         (deny mach-lookup (global-name "com.apple.authd"))
         (deny lsopen)

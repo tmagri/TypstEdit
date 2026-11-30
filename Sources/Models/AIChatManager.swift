@@ -460,20 +460,13 @@ final class AIChatManager: ObservableObject {
         }
     }
 
-    /// Whether `kind` may skip its card: YOLO or a saved allow rule permits
-    /// it, and the safety monitor does not object. Pure enough to call from
-    /// the executor's synchronous `willAutoApprove` hook and from the async
-    /// approval gate alike.
+    /// Whether `kind` may skip its card. The executor's synchronous
+    /// `willAutoApprove` hook routes here, and it must agree with the async
+    /// approval gate (`requestApproval`'s `safetyCanAutoApprove`) exactly —
+    /// otherwise a call could auto-approve in one path and show a card in
+    /// the other. Both go through `safetyCanAutoApprove`.
     private func maySkipApproval(_ kind: PendingApprovalKind) -> Bool {
-        SafetyMonitor.humanApprovedWebHosts = Self.humanApprovedWebHosts(in: messages)
-        return SafetyMonitor.canAutoApprove(
-            kind: kind,
-            yoloMode: yoloMode,
-            rules: settings.permissionRules,
-            trace: AgentTrace.currentTurnTrace(from: messages, task: lastUserTask),
-            userRules: settings.userSafetyRules,
-            mode: settings.safetyMode
-        )
+        return safetyCanAutoApprove(kind)
     }
 
     /// Denies the card on screen and everything queued behind it. Used when
@@ -5568,15 +5561,58 @@ final class AIChatManager: ObservableObject {
     // MARK: - Safety monitor
 
     /// The rules that fired for the turn in progress under the current mode,
-    /// or `nil` when the monitor is off.
-    private var safetyHitsForCurrentTurn: [TraceSafetyRule]? {
+    /// or `nil` when the monitor is not looking at anything.
+    ///
+    /// `including` is the call being decided, when it has one. `beginToolRow`
+    /// writes the row — arguments included — before the tool runs, so for
+    /// every ordinary call the transcript already carries it. Appending it
+    /// again would be wrong; appending it when it is *not* there yet is what
+    /// stops the two readings from disagreeing, which matters now that a
+    /// shell command is one of the things this gate automates.
+    private func safetyHitsForCurrentTurn(
+        including kind: PendingApprovalKind? = nil
+    ) -> [TraceSafetyRule]? {
         guard settings.safetyMode.isActive else { return nil }
-        let trace = AgentTrace.currentTurnTrace(from: session.messages, task: lastUserTask)
         return SafetyMonitor.hits(
-            for: trace,
+            for: currentTurnTrace(including: kind),
             mode: settings.safetyMode,
             userRules: settings.userSafetyRules
         )
+    }
+
+    /// Every rule the monitor records under Bypass, whether or not it stops
+    /// the call. This is what a bypassed call writes into the chat: the mode
+    /// runs the call, but never silently.
+    private func safetyHitsRecordedUnderBypass(
+        including kind: PendingApprovalKind? = nil
+    ) -> [TraceSafetyRule]? {
+        guard settings.safetyMode.isActive else { return nil }
+        return SafetyMonitor.hitsUnderBypass(
+            for: currentTurnTrace(including: kind),
+            mode: settings.safetyMode,
+            userRules: settings.userSafetyRules
+        )
+    }
+
+    /// The turn's trace, with the pending shell command added when the loop
+    /// has not written its row yet.
+    private func currentTurnTrace(including kind: PendingApprovalKind?) -> AgentTrace {
+        var messages = AgentTrace.currentTurn(from: session.messages)
+        if case .runShell(let command) = kind,
+           !messages.contains(where: { $0.toolName == "shell__run"
+               && $0.toolArgumentsJSON?.contains(command) == true }) {
+            let arguments = (try? JSONSerialization.data(
+                withJSONObject: ["command": command]
+            )).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+            messages.append(ChatMessage(
+                role: .toolCall,
+                text: "",
+                toolName: "shell__run",
+                toolArgumentsJSON: arguments,
+                toolStatus: .running
+            ))
+        }
+        return AgentTrace.from(messages: messages, task: lastUserTask)
     }
 
     /// The user's request for the turn in progress: the newest user message.
@@ -5585,30 +5621,91 @@ final class AIChatManager: ObservableObject {
         session.messages.last(where: { $0.role == .user })?.text ?? ""
     }
 
-    /// Whether `kind` may skip its approval card: YOLO or a saved "Always
-    /// allow" rule permits it, and the safety monitor does not object. The
-    /// monitor can only remove an auto-approval, never add one.
+    /// Whether `kind` may skip its approval card.
+    ///
+    /// Three tiers answer it, in this order:
+    ///
+    /// 1. **Bypass Permissions** runs everything — that is the mode — except
+    ///    where a rule that outranks it says the machine would be destroyed.
+    ///    Those still stop on a card.
+    /// 2. **YOLO or a saved allow rule** covers the ordinary work: file
+    ///    writes and edits in the project, web fetches, non-elevated Python
+    ///    and shell commands. Nothing else (elevated runs, screen captures,
+    ///    mail, notes, calendar, shortcuts, skill deletes, MCP and schedule
+    ///    changes, writes outside the folder) is automated by either.
+    /// 3. **The safety monitor** narrows the answer: a turn that tripped a
+    ///    rule puts the call back on a card. This is what makes an automated
+    ///    shell safe — it is not "never look", it is "do not ask about the
+    ///    ordinary case, and ask when it turns dangerous".
+    ///
+    /// A signed-in fetch is the human-decided exception in the middle of
+    /// that: the user has to have approved that host by hand in this
+    /// conversation, so a one-off sign-in never becomes standing permission
+    /// to act as them on that site.
     private func safetyCanAutoApprove(_ kind: PendingApprovalKind) -> Bool {
-        // Bypass Permissions answers every card, before any of the narrower
-        // rules get a say: that is the whole point of the mode. Saved deny
-        // rules are unaffected — the executor refuses those before the gate
-        // is reached — and so is Plan mode, which withholds the tool itself.
-        if effectiveBypassPermissions { return true }
         // A fetch that carries a saved sign-in is a credentialed request, so
         // it is never automated on the strength of the cookies alone: the user
         // had to approve that host by hand in this conversation first. Without
         // that, YOLO would turn a one-off sign-in into standing permission to
-        // act as the user on that site.
+        // act as the user on that site. Checked before everything, Bypass
+        // included — the cookies are the user's session, and the mode is
+        // about cards, not about who is signed in.
         if case .webFetch(_, let siteHost) = kind, let siteHost {
-            guard humanApprovedWebHosts.contains(siteHost.lowercased()) else { return false }
+            guard humanApprovedWebHosts.contains(siteHost.lowercased()) else {
+                if effectiveBypassPermissions {
+                    noteSafetyHits(for: kind, reason: .signedInHostNotApproved)
+                }
+                return false
+            }
+        }
+        if effectiveBypassPermissions {
+            // Bypass is the mode that answers every card, and it skips the
+            // monitor along with them: nothing a rule says stops a call here.
+            // What it must not do is stop the monitor from *looking* — the
+            // hits are still computed and recorded, so the chat says what the
+            // mode ran unreviewed. Recording, never blocking: turning Bypass
+            // into a card would make the mode a lie.
+            noteSafetyHits(for: kind, reason: .plainBypass)
+            return true
         }
         // A read-only scheduled run ignores saved "Always allow" rules (see
         // `PermissionProfile.approvalPolicy`); every other agent honors them.
         let allowRules = honorsSavedAllowRules ? settings.permissionRules : []
         guard PermissionRules.mayAutoApprove(kind, yoloMode: yoloMode, rules: allowRules) else { return false }
         guard settings.safetyMode.isActive else { return true }
-        let hits = safetyHitsForCurrentTurn ?? []
+        let hits = safetyHitsForCurrentTurn(including: kind) ?? []
         return hits.isEmpty
+    }
+
+    /// Why a bypassed call is being recorded.
+    private enum BypassNote {
+        /// The call ran and a rule fired anyway. Recorded, never stopped.
+        case plainBypass
+        /// A signed-in fetch whose host was never approved by hand here.
+        case signedInHostNotApproved
+    }
+
+    /// Records the safety rules that fired for a call that Bypass let through,
+    /// and says so in the chat.
+    ///
+    /// Only Bypass reaches here for a hit: every other mode that trips a rule
+    /// stops on the approval card, which carries the hits itself. A bypassed
+    /// call shows no card, so without this the only record of "your rules
+    /// fired and nothing was asked" would be nothing at all — which is exactly
+    /// the silence a monitor exists to break.
+    private func noteSafetyHits(
+        for kind: PendingApprovalKind,
+        reason: BypassNote
+    ) {
+        switch reason {
+        case .signedInHostNotApproved:
+            errorMessage = "This page needs a saved sign-in, and that site has not been approved by hand in this conversation. Approve it once on its card and later fetches may run. Bypass Permissions does not cover a signed-in fetch on its own, because the request acts as you."
+        case .plainBypass:
+            let hits = safetyHitsRecordedUnderBypass(including: kind) ?? []
+            guard !hits.isEmpty else { return }
+            let titles = hits.map(\.title).joined(separator: "; ")
+            errorMessage = "Safety monitor: \(titles). This ran because Bypass Permissions is on: it was not reviewed first. Turn the mode off to have a rule like this stop a call."
+        }
     }
 
     /// Hosts whose signed-in `web_fetch` the user approved by hand in this
@@ -5687,7 +5784,7 @@ final class AIChatManager: ObservableObject {
         let approval = PendingApproval(
             kind: kind,
             toolCallName: toolCallName,
-            safetyHits: safetyHitsForCurrentTurn ?? []
+            safetyHits: safetyHitsForCurrentTurn(including: kind) ?? []
         )
         // A batch can ask for several cards at once, so queue each request
         // behind whatever is on screen rather than replacing it. The queue is

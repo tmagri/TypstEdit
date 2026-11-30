@@ -210,6 +210,13 @@ final class TypstEditMCPServer {
         if let inputs = arguments["inputs"] as? [String: Any] {
             request.inputs = inputs.mapValues { "\($0)" }
         }
+        if let timeout = arguments["timeout"] as? TimeInterval {
+            request.compileTimeout = timeout
+        } else if let timeout = arguments["timeout"] as? Double {
+            request.compileTimeout = timeout
+        } else if let timeout = arguments["timeout"] as? Int {
+            request.compileTimeout = TimeInterval(timeout)
+        }
         // Agents may send relative paths; without a cwd of their own, the home folder is the only sane base.
         if request.inputPath.map({ !$0.hasPrefix("/") && !$0.hasPrefix("~") }) == true {
             request.workingDirectory = FileManager.default.homeDirectoryForCurrentUser
@@ -223,6 +230,7 @@ final class TypstEditMCPServer {
         }
         var request = request(from: arguments)
         request.checkOnly = checkOnly
+        if request.compileTimeout == nil { request.compileTimeout = 120 }
         let result = await service.compile(request)
         return Self.toolResult(text: result.summary, structured: Self.dictionary(from: result), isError: !result.success)
     }
@@ -367,12 +375,13 @@ final class TypstEditMCPServer {
             [
                 "name": "typst_compile",
                 "title": "Compile Typst document",
-                "description": "Compiles a document to PDF (default), PNG or SVG with TypstEdit's compiler. Returns the written file paths and diagnostics. PNG/SVG write one file per page (name-1.png, name-2.png…).",
+                "description": "Compiles a document to PDF (default), PNG or SVG with TypstEdit's compiler. Returns the written file paths and diagnostics. PNG/SVG write one file per page (name-1.png, name-2.png…). If the compile does not finish within `timeout` seconds (default 120), the compiler is terminated and the call returns a timeout error instead of hanging.",
                 "inputSchema": ["type": "object", "properties": inputProperties.merging([
                     "output": ["type": "string", "description": "Output file or folder. Defaults to the input's folder and name with the format's extension."],
                     "format": ["type": "string", "enum": AgentOutputFormat.allCases.map(\.rawValue), "description": "Output format (default: from `output` extension, else pdf)."],
                     "pages": ["type": "string", "description": "Pages to export, e.g. \"1\" or \"2,4-6\"."],
-                    "ppi": ["type": "integer", "description": "Pixels per inch for PNG (default 144)."]
+                    "ppi": ["type": "integer", "description": "Pixels per inch for PNG (default 144)."],
+                    "timeout": ["type": "number", "description": "Maximum seconds to wait for the compiler (default 120). The process is terminated and reported as a timeout when it exceeds this."]
                 ]) { $1 }],
                 "annotations": ["readOnlyHint": false, "destructiveHint": false, "openWorldHint": false]
             ],

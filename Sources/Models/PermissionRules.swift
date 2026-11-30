@@ -128,7 +128,7 @@ enum PermissionRules {
         case .runPython(let code, _, _):
             return (.python, code)
         case .runShell(let command):
-            return (.shell, command)
+            return (.shell, normalizedCommand(command))
         case .gitStage, .gitCommit, .gitNetwork:
             return (.git, gitResource(for: kind))
         default:
@@ -155,6 +155,12 @@ enum PermissionRules {
 
     static func decision(for kind: PendingApprovalKind, rules: [PermissionRule]) -> PermissionDecision {
         guard let request = request(for: kind) else { return .ask }
+        // A shell rule is matched against the normalized command, so the rule
+        // itself must be normalized too: a hand-typed `git   status` in
+        // Settings would otherwise never match the call it plainly describes.
+        func ruleValue(_ rule: PermissionRule) -> String {
+            request.action == .shell ? normalizedCommand(rule.pattern) : rule.pattern
+        }
         // A batch patch is only allowed when every file in it matches. The
         // deny side is stricter: one denied path refuses the whole batch.
         if case .batchPatch(let changes) = kind {
@@ -170,7 +176,7 @@ enum PermissionRules {
         }
         let matching = rules.filter { rule in
             rule.action == request.action && rule.isUsable
-                && matches(pattern: rule.pattern, value: request.resource,
+                && matches(pattern: ruleValue(rule), value: request.resource,
                            caseInsensitive: request.action == .edit)
         }
         if let deny = matching.first(where: { $0.effect == .deny }) {
@@ -299,6 +305,20 @@ enum PermissionRules {
         components.fragment = nil
         if components.path.isEmpty { components.path = "/" }
         return components.string ?? raw
+    }
+
+    /// A shell command as rules see it: trimmed and every run of whitespace
+    /// collapsed to a single space, so `git   status` and `git status` are
+    /// the same rule — otherwise a deny on `git status` is one stray space
+    /// away from being stepped around. Deliberately *not* a shell parser: no
+    /// quoting, globbing, or `&&` splitting, because a rule that silently
+    /// widened itself to cover a compound command would be worse than one
+    /// that only matches what was typed.
+    static func normalizedCommand(_ command: String) -> String {
+        command
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\n" })
+            .joined(separator: " ")
     }
 
     /// `scheme://host[:port]/` for a URL.

@@ -36,6 +36,8 @@ struct AgentCompileRequest: Sendable {
     var checkOnly = false
     /// Base for relative paths (the shell's cwd for the CLI).
     var workingDirectory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    /// Seconds before the typst process is terminated. nil = no limit.
+    var compileTimeout: TimeInterval? = nil
 }
 
 /// A compiler diagnostic in a stable, machine-readable shape. Paths are absolute
@@ -450,7 +452,7 @@ final class AgentCompileService {
         var status: Int32 = -1
         var output = ""
         for attempt in 0..<4 {
-            (status, output) = await Self.run(typstPath, arguments: typstArguments(diagnosticFormat: "human"), in: rootURL)
+            (status, output) = await Self.run(typstPath, arguments: typstArguments(diagnosticFormat: "human"), in: rootURL, timeout: request.compileTimeout)
             guard status != 0, attempt < 3, kind == "md" || kind == "note", shadowName != nil else { break }
             // Only lines Typst blamed on the shadow file itself may be repaired.
             // An error inside an imported module carries *that* file's line
@@ -490,7 +492,7 @@ final class AgentCompileService {
             // `file:line:col: error: message` format, so re-run in it rather
             // than handing the caller raw box art.
             let (_, shortOutput) = await Self.run(
-                typstPath, arguments: typstArguments(diagnosticFormat: "short"), in: rootURL)
+                typstPath, arguments: typstArguments(diagnosticFormat: "short"), in: rootURL, timeout: request.compileTimeout)
             let shortParsed = TypstDiagnosticParser.parse(shortOutput)
             if !shortParsed.isEmpty {
                 parsed = shortParsed
@@ -736,7 +738,7 @@ final class AgentCompileService {
     }
 
     /// Runs a process off the main actor and returns its exit code and combined output.
-    nonisolated static func run(_ executable: String, arguments: [String], in directory: URL?) async -> (Int32, String) {
+    nonisolated static func run(_ executable: String, arguments: [String], in directory: URL?, timeout: TimeInterval? = nil) async -> (Int32, String) {
         await Task.detached {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: executable)
@@ -757,7 +759,7 @@ final class AgentCompileService {
             // Drain concurrently with the wait so a large diagnostic dump
             // can't fill the pipe and block Typst (wait-then-read deadlocks
             // once the ~64 KB pipe buffer is full).
-            let result = BlockingProcess.run(process, draining: [pipe.fileHandleForReading])
+            let result = BlockingProcess.run(process, draining: [pipe.fileHandleForReading], timeout: timeout)
             return (result.status, result.output)
         }.value
     }

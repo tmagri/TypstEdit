@@ -284,11 +284,10 @@ enum PendingApprovalKind {
     /// as the model wrote it, which is also what the approval card shows and
     /// what a saved permission rule matches.
     ///
-    /// Unlike a script, a command line is opaque: `ls` and `rm -rf ~/…` are
-    /// the same length on a card. That is why a shell run never auto-approves
-    /// in YOLO mode (`canAutoApprove` refuses it), and why the only way to
-    /// skip the card is a saved allow rule for that exact command — which the
-    /// user wrote down themselves.
+    /// Shell commands are opaque on a card, but the safety monitor is what
+    /// makes them safe to automate: a destructive command, a credential
+    /// moving toward the network, or a sweep of writes puts the card back,
+    /// so YOLO is "stop asking me about the ordinary case", not "never look".
     case runShell(command: String)
     /// A `web_fetch` request. The full URL is shown for approval — worth
     /// glancing at the query string, since a fetch is also a request the
@@ -349,10 +348,10 @@ enum PendingApprovalKind {
     case mcpServerDelete(name: String, toolCount: Int)
 
     /// Which approvals are never automated. Publishing always requires a
-    /// human review: YOLO can automate local edits and ordinary scripts, but
-    /// it must never auto-approve a push, an elevated Python run, a shell
-    /// command (opaque on a card), a screen capture, a skill deletion, or an
-    /// MCP server change (a standing grant of new tools).
+    /// human review: YOLO can automate local edits, ordinary scripts and
+    /// ordinary shell commands, but it must never auto-approve a push, an
+    /// elevated Python run, a screen capture, a skill deletion, or an MCP
+    /// server change (a standing grant of new tools).
     func canAutoApprove(yoloMode: Bool) -> Bool {
         if case .gitNetwork(let operation, _, _) = self {
             switch operation {
@@ -364,7 +363,7 @@ enum PendingApprovalKind {
             return false
         }
         switch self {
-        case .screenCapture, .skillDelete, .mcpServerAdd, .mcpServerDelete, .runShell:
+        case .screenCapture, .skillDelete, .mcpServerAdd, .mcpServerDelete:
             return false
         default:
             return yoloMode
@@ -373,14 +372,13 @@ enum PendingApprovalKind {
 
     /// Whether a saved "Always allow" rule may skip this kind's card.
     ///
-    /// Wider than `canAutoApprove`: a shell command is never automated by
-    /// YOLO — the mode is a blanket switch, and a blanket switch over
-    /// opaque command lines is YOLO-for-root — but a rule the user wrote
-    /// for one specific command is a decision about that command. Everything
-    /// YOLO automates is covered too, so the two never disagree.
+    /// The same set as what YOLO may automate, because a shell command became
+    /// one of those. It stays a separate predicate because the two questions
+    /// are genuinely different — YOLO is a mode the user turned on, a rule is
+    /// a decision they wrote down — and because an unattended run honors the
+    /// rules without turning YOLO on.
     var canBeAllowedByRule: Bool {
-        if case .runShell = self { return true }
-        return canAutoApprove(yoloMode: true)
+        canAutoApprove(yoloMode: true)
     }
 
     /// The "Always allow…" rules that could cover this kind of call. Empty

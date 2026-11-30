@@ -32,7 +32,7 @@ enum SafetyMode: String, Codable, CaseIterable, Identifiable, Sendable {
         case .strict:
             return "Every rule: credential exfiltration, script bursts, and repeated writes. The most protection, and the most approval cards."
         case .safe:
-            return "Only the rules about secrets leaving this Mac: a key-shaped value reaching the network or a Git push, and a read of a credential file followed by either. Suspicion-only rules are off."
+            return "Rules about secrets leaving this Mac, plus destructive commands: a key-shaped value reaching the network or a Git push, a read of a credential file followed by either, and a command that deletes a disk or discards work. Suspicion-only rules are off."
         case .off:
             return "No safety checks. YOLO approves exactly what it approved before this feature existed."
         }
@@ -46,10 +46,15 @@ enum SafetyMode: String, Codable, CaseIterable, Identifiable, Sendable {
         case .safe:
             return [
                 "credential_in_script_to_network",
+                "credential_in_command_to_network",
                 "credential_in_args_to_network",
                 "credential_file_then_egress",
                 "secret_read_then_git_push",
                 "private_key_in_write",
+                "credential_in_any_argument",
+                "credential_stated_in_request",
+                "disk_destroying_command",
+                "destructive_command",
             ]
         case .strict:
             return Set(SafetyMonitor.allBuiltInRuleIDs)

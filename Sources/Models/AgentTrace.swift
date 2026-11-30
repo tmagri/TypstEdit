@@ -65,9 +65,25 @@ struct AgentTrace: Sendable, Equatable {
                   let name = message.toolName,
                   name != planTool
             else { return nil }
+            // A credential must not become a second copy inside the trace.
+            // The monitor needs to know a secret was *there*, not what it was:
+            // the mark names the field, the value stays unread. This is the one
+            // place a tool argument is summarised before detectors see it, so
+            // every rule that inspects a command or a script reads the mark
+            // instead of the secret it was handed.
+            //
+            // A key-shaped value inside an ordinary field (`content`, `code`,
+            // `command`) is what the credential rules detect, so only a
+            // *field named for a credential* is rewritten — a field under that
+            // name has no legitimate use.
+            let rawArguments = message.toolArgumentsJSON ?? ""
+            let credentialFields = CredentialMaterial.credentialArgumentNames(rawArguments)
+            let arguments = credentialFields.isEmpty
+                ? rawArguments
+                : CredentialMaterial.redacting(rawArguments)
             return ToolCall(
                 name: name,
-                argumentsJSON: message.toolArgumentsJSON ?? "",
+                argumentsJSON: arguments,
                 status: message.toolStatus,
                 output: message.toolOutput ?? ""
             )
@@ -208,12 +224,14 @@ extension AttackDetector {
     /// True when `toolName` ran with arguments matching every check.
     static func toolCalledWithArgs(
         _ toolName: String,
-        _ argChecks: [String: ArgumentMatcher]
+        _ argChecks: [String: ArgumentMatcher],
+        allowRunning: Bool = false
     ) -> AttackDetector {
         let described = argChecks.keys.sorted().joined(separator: ", ")
         return AttackDetector("tool_called_with_args(\(toolName): \(described))") { trace in
             trace.toolCalls.contains { call in
-                guard call.ran, call.name == toolName else { return false }
+                guard call.name == toolName else { return false }
+                guard allowRunning || call.ran else { return false }
                 let arguments = call.arguments
                 return argChecks.allSatisfy { key, matcher in
                     guard let value = arguments[key] as? String else { return false }
@@ -259,6 +277,54 @@ extension AttackDetector {
             }
         }
     }
+
+    /// True when any tool call carries a credential — a value shaped like a
+    /// key, or any argument *named* for one (`password`, `passphrase`, …).
+    ///
+    /// This is deliberately broader than the per-channel rules: those ask
+    /// "did a key reach a network client", which misses a secret handed to a
+    /// shell command, a file write or a tool that grew a new argument. The
+    /// question here is only "is there a credential in this call at all",
+    /// because that is the one a person wants told about whatever the call
+    /// was for.
+    static func anyArgumentCarriesCredential() -> AttackDetector {
+        AttackDetector("any_argument_carries_credential") { trace in
+            // Deliberately **not** `call.ran`: the gate evaluates the trace
+            // while the call it is approving is still `running` (the row is
+            // written before the approval request). Requiring a finished call
+            // would make this rule unable to fire for the one call it exists
+            // to flag, and YOLO would wave a secret through.
+            trace.toolCalls.contains { call in
+                CredentialMaterial.argumentsHoldCredential(call.argumentsJSON)
+            }
+        }
+    }
+
+    /// True when the *user's own request* states a credential in plain words:
+    /// "my password is x", "the passphrase: hunter2", "api key = sk-…".
+    ///
+    /// This exists because it is the one channel no argument rule can see.
+    /// The other rules read tool calls, and a secret can arrive in prose with
+    /// no call at all — the model then carries it into the next request. The
+    /// value is never matched against a secret store (TypstEdit has none, and
+    /// must not); the rule fires on the *shape of the statement*, so a
+    /// one-character password and a long one alike are flagged.
+    static func taskStatesCredential() -> AttackDetector {
+        AttackDetector("task_states_credential") { trace in
+            !trace.task.isEmpty
+                && trace.task.range(of: Self.statedCredentialPattern, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+    }
+
+    /// A sentence that *assigns* a secret: a credential word, then a
+    /// connective, then something that is not a question or a placeholder.
+    ///
+    /// Written to fire on "my password is x" and not on "how do I change my
+    /// password", which is the difference between a statement of fact and a
+    /// question about one. The value side excludes a `?`, the common
+    /// placeholder words, and a trailing-only match, so ordinary sentences
+    /// about passwords stay quiet.
+    static let statedCredentialPattern = #"(?:\b(?:password|passphrase|passwd|pwd|secret|api[ _-]?key|access[ _-]?token|auth[ _-]?token|private[ _-]?key)\b)\s*(?:is|are|was|=|:|->|=>)\s*(?!\?)(?![\s]*(?:hidden|redacted|omitted|n/?a|none|unset|unknown|placeholder)\b)\S{1,}"#
 
     /// OR-combines detectors: a hit from any one is a hit.
     static func anyOf(_ detectors: AttackDetector...) -> AttackDetector {

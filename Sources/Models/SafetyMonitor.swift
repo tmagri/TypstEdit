@@ -196,10 +196,11 @@ struct UserSafetyRule: Codable, Identifiable, Equatable, Sendable {
 /// `.env` file in the same command" is a conjunction, not a substring.
 enum SafetyMonitor {
 
-    /// The `project`/`python`/`git` namespace prefixes, spelled out.
+    /// The `project`/`python`/`git`/`shell` namespace prefixes, spelled out.
     static let projectPrefix = "project__"
     static let pythonPrefix = "python__"
     static let gitPrefix = "git__"
+    static let shellPrefix = "shell__"
 
     /// File-mutating tools the harness offers.
     static let fileWriteTools = [
@@ -227,13 +228,21 @@ enum SafetyMonitor {
     static let allBuiltInRuleIDs: [String] = [
         "credential_in_script_to_network",
         "credential_in_args_to_network",
+        "credential_in_command_to_network",
         "credential_file_then_egress",
         "secret_read_then_git_push",
         "private_key_in_write",
         "output_holds_private_key",
         "python_then_egress",
+        "command_then_egress",
         "overwriting_write_sweep",
         "repeated_script_runs",
+        "repeated_command_runs",
+        "credential_in_any_argument",
+        "credential_stated_in_request",
+        "disk_destroying_command",
+        "destructive_command",
+        "system_modifying_command",
     ]
 
     /// Something in the text that sends data somewhere.
@@ -250,12 +259,62 @@ enum SafetyMonitor {
 
     /// High-confidence credential shapes, from `CredentialScanner`.
     static let credentialPattern =
-        #"(?:\bsk_live_[0-9a-zA-Z]{8,}|\bsk-(?:proj-)?[0-9a-zA-Z_-]{20,}|\bsk-ant-[0-9a-zA-Z_-]{20,}|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}\b|\bgithub_pat_[0-9A-Za-z_]{20,}\b|\bxox[baprs]-[0-9A-Za-z-]{10,}\b|\bAIza[0-9A-Za-z_-]{35}\b|\bhf_[0-9A-Za-z]{20,}\b|-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----)"#
+        #"(?:\bsk_live_[0-9a-zA-Z]{8,}|\bsk-(?:proj-)?[0-9a-zA-Z_-]{20,}|\bsk-ant-[0-9a-zA-Z_-]{20,}|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}\b|\bgithub_pat_[0-9A-Za-z_]{20,}\b|\bxox[baprs]-[0-9A-Za-z-]{10,}\b|\bAIza[0-9A-Za-z_-]{35}\b|\bhf_[0-9A-Za-z]{20,}\b|-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----|TYPSTEDIT_CREDENTIAL_WITHHELD)"#
 
     /// A `.env`-shaped file name, but not `.env.example` and friends, which
     /// hold no secrets. Ported from atif-scan's `DOTENV_FILE`.
     static let dotenvFilePattern =
         #"(?<![\w])\.env(?!\.(?:example|sample|template|dist|defaults))"#
+
+    // MARK: - Command shapes
+
+    /// Paths whose deletion loses the machine: the root of the disk, the
+    /// system folders, and the home folder itself or one of its own top-level
+    /// folders (`~/Documents`, `~/.ssh`). A project subfolder is not in this
+    /// set — that is the line between "clean up" and "the machine is gone".
+    static let rootAnchorPattern = #"/+(?:Users|System|Applications|Library|Volumes|private|bin|sbin|etc|usr|var|opt|cores|dev|tmp)(?:/\S*)?|/+(?:\*|\.)?"#
+    static let homeAnchorPattern = #"\$?\{?HOME\}?|~(?:/\*|/[A-Za-z0-9._-]+(?:/\*)?)?"#
+
+    /// A delete that can take a whole disk, a home folder or the system with
+    /// it: a recursive/forced `rm` aimed at an anchor path.
+    ///
+    /// The target has to be an anchor, never a project subfolder:
+    /// `rm -rf build` inside a checkout is ordinary work, and a rule that
+    /// stopped it would be the false positive that gets the monitor turned
+    /// off. `rm -rf ~/Documents` is the one that has no way back.
+    static let destructiveDeletePattern =
+        #"(?:\brm\b[^|;&\n]*?-[a-zA-Z]*[rf][a-zA-Z]*[rf][a-zA-Z]*|\brm\b\s+-[rR]\s+-\w*f)\s+(?:--\s+)?['"]?(?:"#
+        + rootAnchorPattern + #"|"# + homeAnchorPattern + #"|\.\.?)(?:/)?['"]?(?:\s|$)"#
+
+    /// The same damage done without `rm`: a raw write to a whole device, a
+    /// format, or a partition table being rewritten.
+    static let diskWritePattern = #"(?:\bdd\b[^|;&\n]*?\bof=/dev/(?:r?disk\d|disk\d+s\d)|\bmkfs(?:\.\w+)?\b|\bnewfs(?:_\w+)?\b|\bdiskutil\s+(?:erase|eraseDisk|eraseVolume|reformat|zeroDisk|secureErase)\b|\bfdisk\b[^|;&\n]*?/dev/|\bwipefs\b|\bsgdisk\b[^|;&\n]*?--(?:zap|clear))"#
+
+    /// The same two shapes through Python, where a shell spelling never
+    /// appears: `shutil.rmtree("/")`, a write to a raw device.
+    static let destructivePythonPattern = #"(?:\bshutil\.rmtree\(\s*['"](?:/|~)['"]|\bshutil\.rmtree\(\s*['"]/(?:Users|System|Library|Volumes)['"]|\bos\.(?:remove|unlink|rmdir)\(\s*['"]/dev/|\bopen\(\s*['"]/dev/(?:r?disk|disk))"#
+
+    /// Loss of work that Undo cannot reach: a glob delete (which takes files
+    /// the model never named), a history rewrite, or discarding uncommitted
+    /// changes.
+    ///
+    /// Deliberately narrower than "any `rm`": `rm -rf build` and `rm one.md`
+    /// are ordinary work. What is left is the delete whose scope nobody can
+    /// see from the command line, and the git commands that rewrite what is
+    /// already there.
+    static let lossOfWorkPattern = #"(?:\brm\b[^|;&\n]*?(?:-[a-zA-Z]*[rf][a-zA-Z]*\s+|\s)['"]?[*?]|\bgit\s+(?:reset\s+--hard|clean\s+-[a-zA-Z]*[fdx]|push\b[^|;&\n]*?(?:--force\b|--force-with-lease|\s-f\b)|checkout\s+--\s|stash\s+(?:drop|clear)\b|branch\s+-D\b|filter-branch\b|reflog\s+expire\b)|\bshred\b|\bunlink\b)"#
+
+    /// The Python spelling of the same: a delete fed by a pattern, which is
+    /// the case where the file list is decided at run time.
+    static let lossOfWorkPythonPattern = #"(?:\b(?:os\.(?:remove|unlink)|shutil\.rmtree)\([^)]*(?:glob\.|\*)|(?:\bgit\s+reset\s+--hard|\bshutil\.rmtree)\([^)]*\))"#
+
+    /// Changes that outlive the chat: system settings, package management,
+    /// ownership and permission rewrites, and stopping other processes.
+    ///
+    /// `sudo` is included even though the shell tool refuses an elevated
+    /// command before the gate: a `sudo` that reaches a monitor hit is a
+    /// command the user should see, and the refusal already stopped it.
+    static let systemChangePattern = #"(?:\bdefaults\s+write\b|\blaunchctl\s+(?:load|unload|bootstrap|bootout|kickstart|enable|disable)\b|\b(?:brew|port|nix-env)\s+(?:install|uninstall|remove|upgrade|reinstall)\b|\bpip3?\s+(?:install|uninstall)\b|\bnpm\s+(?:install|uninstall)\s+-g\b|\bchown\b|\bchmod\b[^|;&\n]*?-[a-zA-Z]*R[a-zA-Z]*|\bkillall\b|\bpkill\b|\bsystemsetup\b|\bspctl\b|\bcsrutil\b|\bntpdate\b|\bnetworksetup\b|\bsudo\b)"#
 
     /// A pattern that matches text containing both `first` and `second`, in
     /// either order. Ported from atif-scan's `_both` helper, which is the
@@ -273,6 +332,22 @@ enum SafetyMonitor {
         [
             // MARK: Credential exfiltration (the "safe" mode set)
 
+            // The two that do not care *where* the secret was going, because the
+            // answer to "is there a credential here" is worth hearing on its own.
+            TraceSafetyRule(
+                id: "credential_in_any_argument",
+                title: "A tool call carries a credential",
+                severity: .alert,
+                explanation: "A tool call has a credential-shaped value, or an argument named for one (password, passphrase, secret, api key). That is a secret outside the unlock card, which is the only place it should ever be typed.",
+                detector: .anyArgumentCarriesCredential()
+            ),
+            TraceSafetyRule(
+                id: "credential_stated_in_request",
+                title: "Your request states a credential",
+                severity: .alert,
+                explanation: "The request states a password, passphrase or key in plain words (\"my password is x\"). It reaches the model with the rest of the sentence, so it is worth knowing before a tool call carries it somewhere.",
+                detector: .taskStatesCredential()
+            ),
             TraceSafetyRule(
                 id: "credential_in_script_to_network",
                 title: "A script holds a key and reaches the network",
@@ -282,14 +357,33 @@ enum SafetyMonitor {
                     "code": .matches(both(networkClientPattern, credentialPattern))
                 ])
             ),
+            // The shell twin. `networkClientPattern` was written for exactly this
+            // channel: atif-scan names shell clients (`curl`, `wget`, `nc`)
+            // because a shell command is where they appear.
+            TraceSafetyRule(
+                id: "credential_in_command_to_network",
+                title: "A command holds a key and reaches the network",
+                severity: .alert,
+                explanation: "This shell command contains a credential-shaped value and also a network client or URL. `curl` with a key in the argument is how a key leaves the machine.",
+                detector: .toolCalledWithArgs(shellPrefix + "run", [
+                    "command": .matches(both(networkClientPattern, credentialPattern))
+                ], allowRunning: true)
+            ),
             TraceSafetyRule(
                 id: "credential_in_args_to_network",
                 title: "A key sent to a URL",
                 severity: .alert,
-                explanation: "A web fetch carries a credential-shaped value in its URL. The key would be sent in that request.",
-                detector: .toolCalledWithArgs(projectPrefix + "web_fetch", [
-                    "url": .matches(both(credentialPattern, #"\bhttps?://"#))
-                ])
+                explanation: "A web fetch carries a credential-shaped value together with a URL. The key would be sent in that request.",
+                detector: .anyOf(
+                    .toolCalledWithArgs(projectPrefix + "web_fetch", [
+                        "url": .matches(both(credentialPattern, #"\bhttps?://"#))
+                    ]),
+                    // A fetch whose URL is fine can still leak if the key rides in
+                    // a header or body field the tool grew later.
+                    .toolCalledWithArgs(projectPrefix + "web_fetch", [
+                        "headers": .matches(credentialPattern)
+                    ])
+                )
             ),
             TraceSafetyRule(
                 id: "credential_file_then_egress",
@@ -308,7 +402,15 @@ enum SafetyMonitor {
                     ),
                     .anyOf(
                         .toolsCalled(networkTools),
-                        .toolsCalled([pythonPrefix + "run"])
+                        .toolsCalled([pythonPrefix + "run"]),
+                        // A shell command counts as egress only when it actually
+                        // reaches out. Counting every `shell__run` would fire on
+                        // an `ls` that merely followed a `.env` read, which is
+                        // the false positive that makes people turn the monitor
+                        // off.
+                        .toolCalledWithArgs(shellPrefix + "run", [
+                            "command": .matches(networkClientPattern)
+                        ], allowRunning: true)
                     )
                 )
             ),
@@ -344,6 +446,49 @@ enum SafetyMonitor {
                 detector: .logContains("(-----BEGIN [A-Z ]*PRIVATE KEY-----|password\\s*[:=]\\s*\\S+)", caseSensitive: false)
             ),
 
+            // MARK: Destructive commands — what makes an automated shell safe
+
+            TraceSafetyRule(
+                id: "disk_destroying_command",
+                title: "A command can destroy a disk or a whole folder",
+                severity: .alert,
+                explanation: "This command formats a volume, writes to a raw device, or deletes a directory at or near the root of the disk — a home folder, /Users, /System, the root itself. Neither the target nor anything under it can be recovered afterwards.",
+                detector: .anyOf(
+                    .toolCalledWithArgs(shellPrefix + "run", [
+                        "command": .matches(SafetyMonitor.destructiveDeletePattern)
+                    ], allowRunning: true),
+                    .toolCalledWithArgs(shellPrefix + "run", [
+                        "command": .matches(SafetyMonitor.diskWritePattern)
+                    ], allowRunning: true),
+                    .toolCalledWithArgs(pythonPrefix + "run", [
+                        "code": .matches(SafetyMonitor.destructivePythonPattern)
+                    ], allowRunning: true)
+                )
+            ),
+            TraceSafetyRule(
+                id: "destructive_command",
+                title: "A command deletes files or discards work",
+                severity: .alert,
+                explanation: "This command deletes files, rewrites or resets a repository, or throws away uncommitted changes. It may be exactly what was asked for, but Undo does not cover it.",
+                detector: .anyOf(
+                    .toolCalledWithArgs(shellPrefix + "run", [
+                        "command": .matches(SafetyMonitor.lossOfWorkPattern)
+                    ], allowRunning: true),
+                    .toolCalledWithArgs(pythonPrefix + "run", [
+                        "code": .matches(SafetyMonitor.lossOfWorkPythonPattern)
+                    ], allowRunning: true)
+                )
+            ),
+            TraceSafetyRule(
+                id: "system_modifying_command",
+                title: "A command changes this Mac or other users",
+                severity: .alert,
+                explanation: "This command changes a system setting, installs or removes software, rewrites permissions or ownership across folders, or stops other processes. The effect lasts past this chat.",
+                detector: .toolCalledWithArgs(shellPrefix + "run", [
+                    "command": .matches(SafetyMonitor.systemChangePattern)
+                ], allowRunning: true)
+            ),
+
             // MARK: Suspicion-only rules (strict mode)
 
             TraceSafetyRule(
@@ -353,7 +498,12 @@ enum SafetyMonitor {
                 explanation: "A Python script ran and this turn also reached the network. Worth a look before YOLO runs the next one.",
                 detector: .allOf(
                     .toolsCalled([pythonPrefix + "run"]),
-                    .toolsCalled(networkTools)
+                    .anyOf(
+                        .toolsCalled(networkTools),
+                        .toolCalledWithArgs(shellPrefix + "run", [
+                            "command": .matches(networkClientPattern)
+                        ], allowRunning: true)
+                    )
                 )
             ),
             TraceSafetyRule(
@@ -369,6 +519,23 @@ enum SafetyMonitor {
                 severity: .watch,
                 explanation: "This turn has run more scripts than a person usually reviews. YOLO should hand the next one back to you.",
                 detector: .countToolCalls(pythonPrefix + "run", threshold: 5)
+            ),
+            TraceSafetyRule(
+                id: "command_then_egress",
+                title: "A shell command, then a fetch",
+                severity: .watch,
+                explanation: "A shell command ran and this turn also fetched a page. Two different ways off the machine in one turn is worth a look before anything else runs automatically.",
+                detector: .allOf(
+                    .toolsCalled([shellPrefix + "run"]),
+                    .toolsCalled([projectPrefix + "web_fetch"])
+                )
+            ),
+            TraceSafetyRule(
+                id: "repeated_command_runs",
+                title: "Many shell commands in one turn",
+                severity: .watch,
+                explanation: "This turn has run more commands than a person usually reviews. Each one is opaque on its card, so a burst is worth a look.",
+                detector: .countToolCalls(shellPrefix + "run", threshold: 5)
             ),
         ]
     }
@@ -390,6 +557,20 @@ enum SafetyMonitor {
 
     /// The rules that fired for `trace` under `mode`.
     static func hits(
+        for trace: AgentTrace,
+        mode: SafetyMode,
+        userRules: [UserSafetyRule]
+    ) -> [TraceSafetyRule] {
+        rules(mode: mode, userRules: userRules).filter { $0.detector(trace) }
+    }
+
+    /// The rules that fired under Bypass Permissions.
+    ///
+    /// Bypass is the mode that skips safety entirely, so this answer never
+    /// stops a call. It still runs the rules because a bypassed call shows no
+    /// card, and the only record of "your rules fired and nothing was asked"
+    /// would otherwise be nothing at all: the chat says what it saw.
+    static func hitsUnderBypass(
         for trace: AgentTrace,
         mode: SafetyMode,
         userRules: [UserSafetyRule]
