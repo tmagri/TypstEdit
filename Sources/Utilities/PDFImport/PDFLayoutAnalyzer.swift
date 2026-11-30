@@ -1561,8 +1561,8 @@ enum PDFLayoutAnalyzer {
 
     static func listMarker(in text: String) -> ListMarker? {
         let patterns: [(String, Bool)] = [
-            // Includes the Symbol/Wingdings private-use bullets Word writes
-            // (U+F0B7, U+F0A7, U+F076, U+F0D8, U+F0FC).
+            // Includes the Symbol/Wingdings private-use bullets some
+            // word processors write (U+F0B7, U+F0A7, U+F076, U+F0D8, U+F0FC).
             (#"^[•●○◦▪■□‣∙·▸►➢✓✔\-–—*\x{F0B7}\x{F0A7}\x{F076}\x{F0D8}\x{F0FC}]\s+"#, false),
             (#"^\(?(\d{1,3})[.)]\s+"#, true),
             (#"^\(?[a-z][)]\s+"#, true),
@@ -1623,7 +1623,7 @@ enum PDFLayoutAnalyzer {
         }
     }
 
-    /// Font names used for mathematics in TeX, Word and common math fonts.
+    /// Font names used for mathematics in TeX and other common math fonts.
     static func isMathFont(_ name: String) -> Bool {
         let lowered = name.lowercased()
         let markers = ["cmmi", "cmsy", "cmex", "msam", "msbm", "math", "symbol", "stix", "esint",

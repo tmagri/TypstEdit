@@ -191,12 +191,12 @@ struct PDFImporter: Sendable {
                            let text = PDFPageExtractor.textInLineShapedRegion(page: page, rect: region.rect, known: item.sizeSample) {
                             recovered += text
                         } else if case .figure(let existing) = region.kind,
-                                  let image = embeddedImage(in: region.rect, page: page, images: item.images) {
-                            // The region is one picture the page draws: keep
-                            // the picture itself, at full resolution, instead
+                                  embeddedImages(in: region.rect, page: page, images: item.images).count > 0 {
+                            // The region is a picture cluster the page draws:
+                            // keep each picture, at full resolution, instead
                             // of re-rendering the area.
                             var figure = existing
-                            figure.embeddedImage = image
+                            figure.embeddedImages = embeddedImages(in: region.rect, page: page, images: item.images)
                             regions.append(PDFRegion(kind: .figure(figure), rect: region.rect))
                         } else {
                             regions.append(region)
@@ -277,19 +277,65 @@ struct PDFImporter: Sendable {
 
     // MARK: - Crops
 
-    /// The single picture a figure region contains, when it is one.
+    /// The pictures a figure region holds, chained into one group.
     ///
-    /// A region that the page fills with exactly one image is that image: its
-    /// own bytes beat a re-render of the area, and a vector chart or a shaded
-    /// text box (no image at all) is left to the crop fallback.
-    private func embeddedImage(in rect: CGRect, page: PDFPage,
-                               images: [PDFImagePlacement]) -> PDFEmbeddedImage? {
-        let inside = images.filter { image in
+    /// A drawing is often a cluster: a photo with an arrow image beside it,
+    /// a trio of photos with marker boxes on them. The grouping rule is
+    /// geometric: a picture joins the group of another picture whose bounds
+    /// it touches within a small tolerance (a base pass and a looser one at
+    /// three times the distance), and groups a picture bridges are merged.
+    /// Pictures that mostly sit inside the region and touch the chain keep
+    /// their own bytes — full resolution, one file each — while a vector
+    /// chart or a shaded text box (no images at all) is left to the crop
+    /// fallback.
+    private func embeddedImages(in rect: CGRect, page: PDFPage,
+                                images: [PDFImagePlacement]) -> [PDFEmbeddedImage] {
+        let members = images.filter { image in
             PDFPageExtractor.insideFraction(image.rect, rect) >= 0.6
         }
-        guard inside.count == 1, let image = inside.first,
-              let data = image.data, !data.isEmpty else { return nil }
-        return PDFEmbeddedImage(rect: image.rect, relativePath: nil, data: data, isJPEG: image.isJPEG)
+        guard !members.isEmpty else { return [] }
+        guard members.allSatisfy({ $0.data != nil && !$0.data!.isEmpty }) else {
+            // A member whose bytes cannot be read would come out half as a
+            // file and half as a crop of the same area: the crop alone keeps
+            // the whole cluster honest.
+            return []
+        }
+
+        // Chain: union-find over placements that touch within tolerance.
+        let base: CGFloat = 1.0, loose: CGFloat = 3.0
+        var parent = Array(0..<members.count)
+        func find(_ i: Int) -> Int {
+            var i = i
+            while parent[i] != i { parent[i] = parent[parent[i]]; i = parent[i] }
+            return i
+        }
+        func touches(_ a: CGRect, _ b: CGRect, _ tolerance: CGFloat) -> Bool {
+            a.insetBy(dx: -tolerance, dy: -tolerance).intersects(b.insetBy(dx: -tolerance, dy: -tolerance))
+        }
+        for i in members.indices {
+            for j in 0..<i where touches(members[i].rect, members[j].rect, base)
+                || touches(members[i].rect, members[j].rect, loose) {
+                parent[max(find(i), find(j))] = min(find(i), find(j))
+            }
+        }
+        // The group that owns the region's centre is the figure; a stray
+        // picture barely clipped by the region's edge stays out.
+        let centre = CGPoint(x: rect.midX, y: rect.midY)
+        var counts: [Int: Int] = [:]
+        for i in members.indices { counts[find(i), default: 0] += 1 }
+        guard !counts.isEmpty else { return [] }
+        let root: Int
+        if let hit = members.firstIndex(where: { $0.rect.contains(centre) }) {
+            root = find(hit)
+        } else {
+            // No member holds the centre: the largest chain is the figure.
+            root = counts.max { $0.value < $1.value }!.key
+        }
+        let group = members.enumerated().filter { find($0.offset) == root }.prefix(64)
+        return group.map { image in
+            PDFEmbeddedImage(rect: image.element.rect, relativePath: nil,
+                             data: image.element.data, isJPEG: image.element.isJPEG)
+        }
     }
 
     /// Removes crops a previous import of the same file wrote, so a re-import
@@ -367,14 +413,24 @@ struct PDFImporter: Sendable {
                 switch block.content {
                 case .figure(var figure):
                     guard options.extractFigures else { continue }
-                    // A figure that is one embedded picture is saved as that
-                    // picture, not as a render of the area: no resampling, no
-                    // page background, no neighbouring ink.
-                    if var embedded = figure.embeddedImage, let data = embedded.data {
-                        embedded.relativePath = save(data, kind: "figure", ext: embedded.isJPEG ? "jpg" : "png")
-                        embedded.data = nil
-                        figure.embeddedImage = embedded
-                        figure.relativePath = embedded.relativePath
+                    // A figure of embedded pictures is saved as those
+                    // pictures, not as a render of the area: no resampling,
+                    // no page background, no neighbouring ink. With more
+                    // than one picture there is no single file, so the
+                    // block's path is the fallback crop for size.
+                    var savedPaths: [String] = []
+                    for index in figure.embeddedImages.indices {
+                        guard let data = figure.embeddedImages[index].data else { continue }
+                        figure.embeddedImages[index].relativePath = save(
+                            data, kind: "figure",
+                            ext: figure.embeddedImages[index].isJPEG ? "jpg" : "png")
+                        figure.embeddedImages[index].data = nil
+                        savedPaths.append(figure.embeddedImages[index].relativePath ?? "")
+                    }
+                    if savedPaths.count == 1, let only = savedPaths.first, !only.isEmpty {
+                        figure.relativePath = only
+                    } else if savedPaths.count > 1 {
+                        figure.relativePath = crop(block.rect, kind: "figure")
                     } else {
                         figure.relativePath = crop(block.rect, kind: "figure")
                     }

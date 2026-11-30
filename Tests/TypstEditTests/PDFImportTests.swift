@@ -471,6 +471,52 @@ final class PDFImportTests: XCTestCase {
         XCTAssertEqual(r, 200); XCTAssertEqual(g, 30); XCTAssertEqual(b, 30)
     }
 
+    /// Two pictures drawn touching — a photo with its arrow image beside it —
+    /// are one figure: both keep their own bytes, and the emitted Typst lays
+    /// them side by side.
+    func testTouchingPicturesFormOneFigure() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("PDFImportTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("pair.pdf")
+
+        var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+        guard let pdf = CGContext(url as CFURL, mediaBox: &box, nil) else { return XCTFail("no PDF context") }
+        pdf.beginPDFPage(nil)
+        func draw(_ string: String, x: CGFloat, y: CGFloat, size: CGFloat = 11) {
+            let font = CTFontCreateWithName("Helvetica" as CFString, size, nil)
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: [.font: font]))
+            pdf.textPosition = CGPoint(x: x, y: y)
+            CTLineDraw(line, pdf)
+        }
+        draw("Inspection photos follow, with marker overlays on each.", x: 72, y: 730)
+        // A photo and its arrow image, drawn touching at x=320.
+        let photo = solidImage(width: 40, height: 30, red: 200, green: 30, blue: 30)
+        let arrow = solidImage(width: 20, height: 10, red: 20, green: 60, blue: 220)
+        pdf.draw(photo, in: CGRect(x: 200, y: 500, width: 120, height: 90))
+        pdf.draw(arrow, in: CGRect(x: 320, y: 530, width: 60, height: 30))
+        pdf.endPDFPage()
+        pdf.closePDF()
+
+        let result = try await PDFImporter(sourceURL: url, outputDirectory: folder, baseName: "pair").run()
+        guard let figureBlock = result.document.blocks.first(where: { $0.kind == .figure }) else {
+            return XCTFail("no figure block: \(result.typst)")
+        }
+        guard case .figure(let figure) = figureBlock.content else {
+            return XCTFail("not a figure: \(result.typst)")
+        }
+        // Both pictures kept their own bytes, chained as one group.
+        XCTAssertEqual(figure.embeddedImages.count, 2, result.typst)
+        let paths = figure.embeddedImages.compactMap(\.relativePath)
+        XCTAssertEqual(paths.count, 2, result.typst)
+        for path in paths {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent(path).path),
+                          "missing \(path)")
+        }
+        // The emitted Typst lays the pair side by side in one figure.
+        XCTAssertTrue(result.typst.contains("grid(columns: 2"), result.typst)
+    }
+
     /// A picture drawn inside a ruled table's cell is kept with that cell:
     /// the emitted Typst places an `#image(...)` in the cell that held it.
     func testTableCellPictureIsPlacedInItsCell() async throws {

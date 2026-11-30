@@ -326,16 +326,65 @@ enum PDFImportEmitter {
     }
 
     private static func typstFigure(_ figure: PDFFigure, rect: CGRect, contentWidth: CGFloat) -> String? {
-        guard let path = figure.relativePath else { return nil }
-        // An embedded picture is written at its own placement size, so the
-        // figure matches the page; a crop is a render of the whole region.
-        let drawn = figure.embeddedImage?.rect ?? rect
-        let width = widthPercent(drawn.width, of: contentWidth)
-        var text = "#figure(\n  image(\"\(escapeString(path))\", width: \(width)%),\n"
+        // The pictures the page itself drew, saved to their own files.
+        let pictures = figure.embeddedImages.compactMap { image -> (path: String, rect: CGRect)? in
+            guard let path = image.relativePath else { return nil }
+            return (path, image.rect)
+        }
+        guard !pictures.isEmpty || figure.relativePath != nil else { return nil }
+
+        var text = "#figure(\n"
+        if pictures.count <= 1 {
+            // One picture, or a crop of the whole region: a single image at
+            // its own placement size (or the region's, for a crop).
+            let path = pictures.first?.path ?? figure.relativePath!
+            let drawn = pictures.first?.rect ?? rect
+            let width = widthPercent(drawn.width, of: contentWidth)
+            text += "  image(\"\(escapeString(path))\", width: \(width)%),\n"
+        } else {
+            // A cluster: pictures drawn abreast stay abreast, each at the
+            // share of the region's width it had on the page.
+            let rows = pictureRows(pictures)
+            let total = max(rows.map { row in row.reduce(CGFloat(0)) { $0 + $1.rect.width } }.max() ?? 1, 1)
+            for row in rows {
+                let shares = row.map { max(10, Int(($0.rect.width / total * 100).rounded())) }
+                let joined = zip(row, shares).map { picture, share in
+                    "[#image(\"\(escapeString(picture.path))\", width: \(share)%)]"
+                }.joined(separator: " ")
+                if row.count == 1 {
+                    text += "  image(\"\(escapeString(row[0].path))\", width: \(shares[0])%),\n"
+                } else {
+                    text += "  grid(columns: \(row.count), \(joined)),\n"
+                }
+            }
+        }
         if let caption = figure.caption {
             text += "  caption: [\(escapeMarkup(stripCaptionLabel(caption), atLineStart: false))],\n"
         }
         return text + ")"
+    }
+
+    /// Groups a cluster's pictures into rows: pictures whose rectangles
+    /// overlap vertically were drawn abreast and belong in one row. The
+    /// result is top to bottom, left to right.
+    private static func pictureRows(_ pictures: [(path: String, rect: CGRect)]) -> [[(path: String, rect: CGRect)]] {
+        let sorted = pictures.sorted {
+            if abs($0.rect.maxY - $1.rect.maxY) > 2 { return $0.rect.maxY > $1.rect.maxY }
+            return $0.rect.minX < $1.rect.minX
+        }
+        var rows: [[(path: String, rect: CGRect)]] = []
+        for picture in sorted {
+            if let last = rows.last, let reference = last.first {
+                let overlap = min(reference.rect.maxY, picture.rect.maxY) - max(reference.rect.minY, picture.rect.minY)
+                let shorter = min(reference.rect.height, picture.rect.height)
+                if overlap > shorter * 0.5 {
+                    rows[rows.count - 1].append(picture)
+                    continue
+                }
+            }
+            rows.append([picture])
+        }
+        return rows.map { $0.sorted { $0.rect.minX < $1.rect.minX } }
     }
 
     private static func typstFormula(_ formula: PDFFormula, rect: CGRect) -> String? {

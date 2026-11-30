@@ -235,10 +235,11 @@ struct PDFFigure: Sendable, Equatable, Codable {
     /// The cropped image on disk, relative to the output `.typ`'s folder.
     var relativePath: String?
     var caption: String?
-    /// The picture when the figure is one image drawn by the page (a photo,
-    /// a chart or a logo): its own bytes, not a re-render of the region. The
+    /// The pictures when the figure is image content the page draws
+    /// directly (a photo, a chart or a logo, or a cluster of touching
+    /// pictures): their own bytes, not a re-render of the region. The
     /// crop is the fallback for vector drawings and page furniture.
-    var embeddedImage: PDFEmbeddedImage? = nil
+    var embeddedImages: [PDFEmbeddedImage] = []
 }
 
 /// One picture read out of a PDF page, with its placement rectangle.
