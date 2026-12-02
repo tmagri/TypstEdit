@@ -135,6 +135,21 @@ struct ContentView: View {
                     .shadow(color: themeManager.shadowColor, radius: themeManager.shadowRadius, x: 0, y: 5)
                     .padding(.vertical, 12)
                     .background(WindowAccessor { window in self.hostingWindow = window })
+                    // Extra document windows are AppKit NSWindows; SwiftUI
+                    // never bridges `.toolbar` into those at the macOS 13
+                    // deployment target, so they get a real NSToolbar hosting
+                    // the same controls instead. The host no-ops for the
+                    // SwiftUI main window, and stays out of the welcome
+                    // screen, where the main window shows no toolbar either.
+                    .background {
+                        if !isShowingWelcome {
+                            DocumentWindowToolbar(
+                                left: titleBarUndoRedo,
+                                title: titleBarDocumentTitle,
+                                right: titleBarActions
+                            )
+                        }
+                    }
                 )
             )
         )
@@ -1421,70 +1436,90 @@ struct ContentView: View {
         }
     }
     
-    @ToolbarContentBuilder
-    private var appToolbar: some ToolbarContent {
-        ToolbarItem(placement: .navigation) {
-            HStack(spacing: 8) {
-                Button(action: editorController.undo) {
-                    Image(systemName: "arrow.uturn.backward").foregroundColor(themeManager.textColor)
-                        .padding(6).background(Color.primary.opacity(0.05)).cornerRadius(8)
-                }
-                .help("Undo (Cmd+Z)").buttonStyle(.plain)
-                
-                Button(action: editorController.redo) {
-                    Image(systemName: "arrow.uturn.forward").foregroundColor(themeManager.textColor)
-                        .padding(6).background(Color.primary.opacity(0.05)).cornerRadius(8)
-                }
-                .help("Redo (Cmd+Shift+Z)").buttonStyle(.plain)
+    // MARK: - Title bar controls
+    //
+    // These are shared by SwiftUI's `.toolbar` (the main window) and by the
+    // `NSToolbar` that `DocumentWindowToolbar` installs in every other window.
+    // SwiftUI does not bridge `.toolbar` into the plain `NSWindow`s that extra
+    // document windows use when the app is built for macOS 13, so those windows
+    // showed an empty title bar with no search/save/print/share buttons; the
+    // installed toolbar renders the same controls there.
+
+    private var titleBarUndoRedo: some View {
+        HStack(spacing: 8) {
+            Button(action: editorController.undo) {
+                Image(systemName: "arrow.uturn.backward").foregroundColor(themeManager.textColor)
+                    .padding(6).background(Color.primary.opacity(0.05)).cornerRadius(8)
             }
+            .help("Undo (Cmd+Z)").buttonStyle(.plain)
+
+            Button(action: editorController.redo) {
+                Image(systemName: "arrow.uturn.forward").foregroundColor(themeManager.textColor)
+                    .padding(6).background(Color.primary.opacity(0.05)).cornerRadius(8)
+            }
+            .help("Redo (Cmd+Shift+Z)").buttonStyle(.plain)
         }
-        ToolbarItem(placement: .principal) {
-            Text("\(selectedFile?.lastPathComponent ?? "")\(editorController.hasUnsavedChanges ? "*" : "")")
-                .font(.system(size: 13, weight: .medium, design: .rounded))
-                .foregroundColor(themeManager.textColor)
-                .padding(.horizontal, 10).padding(.vertical, 4)
-                .background(Color.primary.opacity(0.3)).cornerRadius(8)
-        }
-        ToolbarItem(placement: .primaryAction) {
+    }
+
+    private var titleBarDocumentTitle: some View {
+        // An untitled buffer shows a chip like any other document; an empty
+        // chip would leave the title bar looking broken and, in the installed
+        // NSToolbar, collapse the centred group.
+        let name = selectedFile?.lastPathComponent
+            ?? (fileSystem.isNewUnsavedFile ? "Untitled" : "")
+        return Text("\(name)\(editorController.hasUnsavedChanges && !name.isEmpty ? "*" : "")")
+            .font(.system(size: 13, weight: .medium, design: .rounded))
+            .foregroundColor(themeManager.textColor)
+            .padding(.horizontal, 10).padding(.vertical, 4)
+            .background(Color.primary.opacity(0.3)).cornerRadius(8)
+    }
+
+    private var titleBarActions: some View {
+        HStack(spacing: 8) {
+            Button(action: { editorController.showFindPanel() }) {
+                Image(systemName: "magnifyingglass").foregroundColor(themeManager.textColor)
+                    .padding(6).background(Color.primary.opacity(0.05)).cornerRadius(8)
+            }
+            .help("Search (Cmd+F)").buttonStyle(.plain)
+
+            Rectangle().fill(Color.gray.opacity(0.3)).frame(width: 1, height: 16)
             HStack(spacing: 8) {
-                Button(action: { editorController.showFindPanel() }) {
-                    Image(systemName: "magnifyingglass").foregroundColor(themeManager.textColor)
+                Button(action: { saveFile() }) {
+                    Image(systemName: "square.and.arrow.down").foregroundColor(themeManager.textColor)
                         .padding(6).background(Color.primary.opacity(0.05)).cornerRadius(8)
                 }
-                .help("Search (Cmd+F)").buttonStyle(.plain)
-                
-                Rectangle().fill(Color.gray.opacity(0.3)).frame(width: 1, height: 16)
-                HStack(spacing: 8) {
-                    Button(action: { saveFile() }) {
-                        Image(systemName: "square.and.arrow.down").foregroundColor(themeManager.textColor)
+                .help("Save (Cmd+S)").keyboardShortcut("s", modifiers: .command).buttonStyle(.plain)
+
+                // Markdown files compile to PDF exactly like Typst files (the
+                // preview pipeline converts them), so they get Print/Share too.
+                if editorController.isTypstFile || editorController.isMarkdownFile {
+                    Button(action: { Task { await printPDF() } }) {
+                        Image(systemName: "printer").foregroundColor(themeManager.textColor)
                             .padding(6).background(Color.primary.opacity(0.05)).cornerRadius(8)
                     }
-                    .help("Save (Cmd+S)").keyboardShortcut("s", modifiers: .command).buttonStyle(.plain)
-                    
-                    // Markdown files compile to PDF exactly like Typst files (the
-                    // preview pipeline converts them), so they get Print/Share too.
-                    if editorController.isTypstFile || editorController.isMarkdownFile {
-                        Button(action: { Task { await printPDF() } }) {
-                            Image(systemName: "printer").foregroundColor(themeManager.textColor)
-                                .padding(6).background(Color.primary.opacity(0.05)).cornerRadius(8)
-                        }
-                        .help("Print").buttonStyle(.plain)
+                    .help("Print").buttonStyle(.plain)
 
-                        ShareButton(fileURL: editorController.cleanPDFURL ?? exportedPDFURL ?? currentPDFURL ?? compiler.currentShadowPDFURL).frame(width: 28, height: 28)
-                            .padding(4).background(Color.primary.opacity(0.3)).cornerRadius(8).help("Share")
-                            .onHover { inside in
-                                if inside && editorController.cleanPDFURL == nil {
-                                    Task { await editorController.generateCleanPDF(compiler: compiler, fileURL: selectedFile, fallbackPreviewURL: currentPDFURL) }
-                                }
+                    ShareButton(fileURL: editorController.cleanPDFURL ?? exportedPDFURL ?? currentPDFURL ?? compiler.currentShadowPDFURL).frame(width: 28, height: 28)
+                        .padding(4).background(Color.primary.opacity(0.3)).cornerRadius(8).help("Share")
+                        .onHover { inside in
+                            if inside && editorController.cleanPDFURL == nil {
+                                Task { await editorController.generateCleanPDF(compiler: compiler, fileURL: selectedFile, fallbackPreviewURL: currentPDFURL) }
                             }
-                    }
-                }
-                if let lastSaved = lastSaved {
-                    Text("Last saved: \(lastSaved.formatted(date: .omitted, time: .shortened))")
-                        .font(.caption).foregroundColor(.secondary)
+                        }
                 }
             }
+            if let lastSaved = lastSaved {
+                Text("Last saved: \(lastSaved.formatted(date: .omitted, time: .shortened))")
+                    .font(.caption).foregroundColor(.secondary)
+            }
         }
+    }
+
+    @ToolbarContentBuilder
+    private var appToolbar: some ToolbarContent {
+        ToolbarItem(placement: .navigation) { titleBarUndoRedo }
+        ToolbarItem(placement: .principal) { titleBarDocumentTitle }
+        ToolbarItem(placement: .primaryAction) { titleBarActions }
     }
     
     // Custom search bar removed in favor of native panel    
