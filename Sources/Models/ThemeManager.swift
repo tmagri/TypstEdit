@@ -56,10 +56,30 @@ class ThemeManager: ObservableObject {
         })
     }
     
+    /// Opaque colour drawn around and between the preview's pages. The 20 pt
+    /// frame around the `PDFView` uses it as well as the view itself, so the
+    /// two read as one surface.
+    ///
+    /// It has to contrast with the page, or page breaks vanish. PDFKit does
+    /// draw a gap and a shadow between pages, but that shadow is only a few
+    /// percent darker than the page, which is invisible once the page and its
+    /// surround share a colour: white pages on the old white background ran
+    /// together into one continuous strip. Pages are white in light mode and
+    /// `#1a1a1a` in dark mode (`TypstCompiler.darkModePreamble`), so the light
+    /// surround is a mid grey and the dark one near-black.
+    ///
+    /// Must stay opaque: PDFKit paints a transparent background white, and the
+    /// colour must not depend on the vibrancy behind the window, which the
+    /// `PDFView` cannot see.
+    static func pdfPageSurround(isDark: Bool) -> NSColor {
+        isDark
+            ? NSColor(srgbRed: 0.04, green: 0.04, blue: 0.04, alpha: 1)   // #0a0a0a
+            : NSColor(srgbRed: 0.82, green: 0.82, blue: 0.82, alpha: 1)   // #d1d1d1
+    }
+    
     var pdfBackground: Color {
         Color(NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? 
-            NSColor.black.withAlphaComponent(0.35) : NSColor.black.withAlphaComponent(0.1)
+            Self.pdfPageSurround(isDark: appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
         })
     }
     

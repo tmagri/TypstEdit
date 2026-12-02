@@ -68,7 +68,10 @@ struct PreviewView: NSViewRepresentable {
         let pdfView = PreviewPDFView()
         pdfView.autoScales = true
         pdfView.displayMode = .singlePageContinuous
-        pdfView.backgroundColor = isPreviewDarkMode ? NSColor(calibratedWhite: 0.1, alpha: 1.0) : .white
+        // Must contrast with the page (white / #1a1a1a), or PDFKit's faint page
+        // shadow cannot mark page breaks and the pages run together. Same colour
+        // as the frame around this view, so they read as one surface.
+        pdfView.backgroundColor = ThemeManager.pdfPageSurround(isDark: isPreviewDarkMode)
         pdfView.wantsLayer = true
 
         context.coordinator.startObservingScale(pdfView)
@@ -85,7 +88,7 @@ struct PreviewView: NSViewRepresentable {
         context.coordinator.onEffectiveScaleChange = onEffectiveScaleChange
 
         // 1. Sync Background Color with Dark/Light state first to avoid any flash.
-        let targetColor = isPreviewDarkMode ? NSColor(calibratedWhite: 0.1, alpha: 1.0) : .white
+        let targetColor = ThemeManager.pdfPageSurround(isDark: isPreviewDarkMode)
         if pdfView.backgroundColor != targetColor {
             pdfView.backgroundColor = targetColor
         }

@@ -33,8 +33,27 @@ enum CompilerRegex {
     // import/include regex below already does) catches both forms instead
     // of only the standalone `#image(...)` case.
     static let webImage = try! NSRegularExpression(pattern: #"\bimage\(\s*"([^"]*)""#)
-    static let relativeImport = try! NSRegularExpression(pattern: #"(\b(?:import|include)\s+")([^/@.][^"]*)(")"#)
+    // Relative references that must be rebased from the source folder to the
+    // shadow copy in `temp/` (see `rewriteRelativeImports`). Each skips
+    // `../` (its historical exclusion), root-absolute `/…` (resolved by
+    // `--root`), packages `@…`, home paths and URLs; a leading `./` is
+    // rebased like a bare name.
+    static let relativeImport = try! NSRegularExpression(pattern: #"(\b(?:import|include)\s+")(?!\.\./)(?![/@])([^"]*)(")"#)
     static let relativeImage = try! NSRegularExpression(pattern: #"(\bimage\(\s*")(?!\.\./)(?![/~])(?!https?://)([^"]+)(")"#)
+    // The path argument of Typst's data-loading functions: `toml("lang.toml")`,
+    // `json(…)`, `yaml(…)`, `csv(…)`, `xml(…)`, `read(…)`, `bibliography(…)`,
+    // `embed(…)`, `csl(…)`. Like `image("…")` the path is relative to the
+    // *source* file, so an un-rewritten `lang.toml` made Typst look for it in
+    // `temp/`. Every relative form is rebased (`../…` too); what is not a
+    // project-relative path at all is sorted out in `rebaseDataLoadPath`,
+    // which this pass and the bibliography list share. The lookbehind keeps a
+    // user function such as `my-toml("…")` out.
+    static let relativeDataLoad = try! NSRegularExpression(
+        pattern: #"((?<![\w-])(?:toml|json|yaml|csv|xml|read|bibliography|embed|csl)\(\s*")([^"]+)(")"#)
+    /// The list form `bibliography(("a.bib", "b.bib"))`: the whole string
+    /// list between the inner parentheses, so each entry can be rebased.
+    static let bibliographyList = try! NSRegularExpression(
+        pattern: #"((?<![\w-])bibliography\(\s*\()([^)]*)(\))"#)
     static let fontArgument = try! NSRegularExpression(pattern: #"font\s*:\s*(?:"[^"]*"|\([^()]*\))"#)
     static let quotedString = try! NSRegularExpression(pattern: #""([^"]*)""#)
     // Raw-block OPENING fence line: optional indent, a run of 3+ backticks,
@@ -3030,7 +3049,7 @@ class TypstCompiler: ObservableObject {
     /// is nested under a subdirectory, we compute the path relative to the temp directory
     /// rather than blindly prepending `../`.
     private static let relativeImportExceptBridge = try! NSRegularExpression(
-        pattern: #"(\b(?:import|include)\s+")(?!"# + NSRegularExpression.escapedPattern(for: CalcPlugin.bridgeFileName) + #"")([^/@.][^"]*)(")"#)
+        pattern: #"(\b(?:import|include)\s+")(?!"# + NSRegularExpression.escapedPattern(for: CalcPlugin.bridgeFileName) + #"")(?!\.\./)(?![/@])([^"]*)(")"#)
 
     func rewriteRelativeImports(in content: String, sourceDirectory: URL?, tempDirectory: URL?) async -> String {
         // Preserve the old behavior when no source context is available.
@@ -3104,6 +3123,10 @@ class TypstCompiler: ObservableObject {
             processed.replaceSubrange(fullRange, with: rewritten)
         }
 
+        // `toml("lang.toml")` and friends: the path is relative to the source
+        // file, exactly like an import, so it is rebased the same way.
+        processed = Self.rewriteDataLoads(in: processed, relativePrefix: prefixForImports)
+
         return processed
     }
 
@@ -3124,6 +3147,8 @@ class TypstCompiler: ObservableObject {
             range: NSRange(0..<processed.utf16.count),
             withTemplate: "$1../$2$3"
         )
+
+        processed = Self.rewriteDataLoads(in: processed, relativePrefix: "../")
 
         return processed
     }
@@ -3149,7 +3174,88 @@ class TypstCompiler: ObservableObject {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return rawPath }
         if relativePrefix.isEmpty { return trimmed }
-        return relativePrefix + trimmed
+        // A leading `./` adds nothing once the prefix is in front:
+        // `.././lib.typ` and `../lib.typ` name the same file.
+        let path = trimmed.hasPrefix("./") ? String(trimmed.dropFirst(2)) : trimmed
+        return relativePrefix + path
+    }
+
+    // MARK: - Data-Load Path Rewriter
+
+    /// Rebases the path argument of Typst's data-loading functions (`toml`,
+    /// `json`, `yaml`, `csv`, `xml`, `read`, `bibliography`, `embed`, `csl`)
+    /// from the source folder to the shadow copy, the way `rewriteRelativeImports`
+    /// does for `#import` and `image("…")`. Without it, `#let lang = toml("lang.toml")`
+    /// failed in the preview with "file not found (searched at …/temp/lang.toml)"
+    /// while compiling fine on its own. Shadow-source only: the user's file is
+    /// never modified.
+    ///
+    /// `relativePrefix` is the path from the shadow's folder back to the source
+    /// folder (`../` for `<project>/temp/`), or empty when the shadow already
+    /// lives there — then nothing needs rebasing.
+    nonisolated static func rewriteDataLoads(in content: String, relativePrefix: String) -> String {
+        guard !relativePrefix.isEmpty, content.contains("\"") else { return content }
+        let nsContent = content as NSString
+        var processed = content
+
+        // Right-to-left so the ranges of earlier matches survive the replacements.
+        for match in CompilerRegex.relativeDataLoad.matches(
+            in: content, options: [], range: NSRange(0..<nsContent.length)
+        ).reversed() {
+            let rawPath = nsContent.substring(with: match.range(at: 2))
+            guard let rebased = rebaseDataLoadPath(rawPath, relativePrefix: relativePrefix),
+                  let fullRange = Range(match.range, in: processed) else { continue }
+            processed.replaceSubrange(
+                fullRange,
+                with: nsContent.substring(with: match.range(at: 1)) + rebased + "\"")
+        }
+
+        // `#bibliography(("a.bib", "b.bib"))`: several files in one list.
+        for match in CompilerRegex.bibliographyList.matches(
+            in: processed, options: [], range: NSRange(0..<processed.utf16.count)
+        ).reversed() {
+            let list = (processed as NSString).substring(with: match.range(at: 2))
+            let rebased = rebasePathLiterals(in: list, relativePrefix: relativePrefix)
+            if rebased != list, let listRange = Range(match.range(at: 2), in: processed) {
+                processed.replaceSubrange(listRange, with: rebased)
+            }
+        }
+        return processed
+    }
+
+    /// Rebases every quoted path in a string list such as `"a.bib", "b.bib"`.
+    private nonisolated static func rebasePathLiterals(in list: String, relativePrefix: String) -> String {
+        let nsList = list as NSString
+        var processed = list
+        for match in CompilerRegex.quotedString.matches(
+            in: list, options: [], range: NSRange(0..<nsList.length)
+        ).reversed() {
+            let rawPath = nsList.substring(with: match.range(at: 1))
+            guard let rebased = rebaseDataLoadPath(rawPath, relativePrefix: relativePrefix),
+                  let fullRange = Range(match.range, in: processed) else { continue }
+            processed.replaceSubrange(fullRange, with: "\"" + rebased + "\"")
+        }
+        return processed
+    }
+
+    /// `lang.toml` → `../lang.toml` for a shadow one folder below the source;
+    /// `./lang.toml` and `../shared/lang.toml` are rebased the same way, since
+    /// every relative form is relative to the source folder (Typst normalizes
+    /// the `.`/`..` segments the prefix introduces). Nil for an empty literal
+    /// or one that is not relative to the source file at all: root-absolute
+    /// `/…` (resolved by `--root`), `~…`, a package `@…`, a URL.
+    private nonisolated static func rebaseDataLoadPath(_ rawPath: String, relativePrefix: String) -> String? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isProjectForeignPath(trimmed) else { return nil }
+        let path = trimmed.hasPrefix("./") ? String(trimmed.dropFirst(2)) : trimmed
+        return relativePrefix + path
+    }
+
+    /// True for a path literal that does not name a file relative to the source.
+    private nonisolated static func isProjectForeignPath(_ path: String) -> Bool {
+        if path.hasPrefix("/") || path.hasPrefix("~") || path.hasPrefix("@") { return true }
+        let lower = path.lowercased()
+        return lower.hasPrefix("http://") || lower.hasPrefix("https://")
     }
 
     // MARK: - Testing Hooks (DEBUG)
