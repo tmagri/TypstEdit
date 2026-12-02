@@ -5,9 +5,16 @@ import XCTest
 /// source. The preview compiles a copy of the buffer written into `temp/`, so
 /// every path that is relative to the *source* file must be rebased or Typst
 /// looks for the file next to the shadow copy. `#import` and `image("…")` were
-/// covered; the data-loading functions were not, which made
+/// covered; the file-loading functions were not, which made
 /// `#let lang-data = toml("lang.toml")` fail with "file not found (searched
 /// at …/temp/lang.toml)" although the document compiled fine on its own.
+///
+/// The set of constructs below was established against Typst 0.15.1 and its
+/// changelogs: `image`, `cbor`, `csv`, `json`, `toml`, `xml`, `yaml`, `read`,
+/// `plugin`, `bibliography`, `pdf.attach` and the `path` constructor take a
+/// path positionally; `bibliography.style`, `cite.style`, `raw.theme` and
+/// `raw.syntaxes` take one as a named argument. (`image` does not accept a
+/// list; `embed`, `csl` and `citestyle` do not exist in 0.15.)
 @MainActor
 final class DataLoadPathRewriterTests: XCTestCase {
 
@@ -22,17 +29,19 @@ final class DataLoadPathRewriterTests: XCTestCase {
         XCTAssertEqual(rewritten, "#let lang-data = toml(\"../lang.toml\")")
     }
 
-    func testEveryDataLoadingFunctionIsRebased() {
+    func testEveryPathTakingFunctionIsRebased() {
         let content = """
         #let a = toml("config/a.toml")
         #let b = json("data/b.json")
         #let c = yaml("c.yaml")
         #let d = csv("d.csv")
         #let e = xml("e.xml")
-        #let f = read("f.txt")
-        #let g = bibliography("g.bib")
-        #let h = embed("assets/")
-        #let i = csl("i.csl")
+        #let f = cbor("f.cbor")
+        #let g = read("g.txt")
+        #let h = bibliography("refs.bib")
+        #let i = plugin("i.wasm")
+        #let j = path("a.toml")
+        #pdf.attach("invoice.xml", mime-type: "application/xml", description: "Invoice")
         """
         let rewritten = TypstCompiler.rewriteDataLoads(in: content, relativePrefix: "../")
         let expected = """
@@ -41,30 +50,40 @@ final class DataLoadPathRewriterTests: XCTestCase {
         #let c = yaml("../c.yaml")
         #let d = csv("../d.csv")
         #let e = xml("../e.xml")
-        #let f = read("../f.txt")
-        #let g = bibliography("../g.bib")
-        #let h = embed("../assets/")
-        #let i = csl("../i.csl")
+        #let f = cbor("../f.cbor")
+        #let g = read("../g.txt")
+        #let h = bibliography("../refs.bib")
+        #let i = plugin("../i.wasm")
+        #let j = path("../a.toml")
+        #pdf.attach("../invoice.xml", mime-type: "application/xml", description: "Invoice")
         """
         XCTAssertEqual(rewritten, expected)
     }
 
     /// Named arguments after the path are not paths themselves: the delimiter
-    /// `";"` must survive untouched.
+    /// `";"` and the MIME type must survive untouched.
     func testNamedArgumentsAfterThePathAreUntouched() {
         let rewritten = TypstCompiler.rewriteDataLoads(
             in: "#csv(\"data.csv\", row-type: array, delimiter: \";\")", relativePrefix: "../")
         XCTAssertEqual(rewritten, "#csv(\"../data.csv\", row-type: array, delimiter: \";\")")
     }
 
+    /// The indirection a text rewrite *can* follow (Typst 0.15+): the path
+    /// is constructed from a literal, so it is rebased where it is built.
+    func testPathConstructorIsRebasedSoVariablesCarryTheRightLocation() {
+        let rewritten = TypstCompiler.rewriteDataLoads(
+            in: "#let lang = path(\"lang.toml\")\n#toml(lang)", relativePrefix: "../")
+        XCTAssertEqual(rewritten, "#let lang = path(\"../lang.toml\")\n#toml(lang)")
+    }
+
     // MARK: - What is not a project-relative path
 
-    func testRootAbsoluteHomePackageAndURLArgumentsAreLeftAlone() {
+    func testRootAbsoluteHomeAndURLArgumentsAreLeftAlone() {
         let content = """
         #let a = toml("/config/a.toml")
         #let b = json("~/data/b.json")
-        #let c = csl("@preview/citeproc:0.1.0")
         #let d = read("https://example.com/f.txt")
+        #let e = path("/config/a.toml")
         """
         XCTAssertEqual(TypstCompiler.rewriteDataLoads(in: content, relativePrefix: "../"), content)
     }
@@ -74,6 +93,7 @@ final class DataLoadPathRewriterTests: XCTestCase {
         #let a = my-toml("lang.toml")
         #let b = thread("lang.toml")
         #let c = spread("lang.toml")
+        #let d = my.path("lang.toml")
         """
         XCTAssertEqual(TypstCompiler.rewriteDataLoads(in: content, relativePrefix: "../"), content)
     }
@@ -107,7 +127,7 @@ final class DataLoadPathRewriterTests: XCTestCase {
         XCTAssertEqual(rewritten, "#let lang-data = toml(\"../sub/../shared/lang.toml\")")
     }
 
-    // MARK: - Bibliography list
+    // MARK: - Bibliography
 
     /// Entry by entry: each path is judged on its own, so a root-absolute,
     /// home or URL entry in the same list stays as written.
@@ -118,6 +138,70 @@ final class DataLoadPathRewriterTests: XCTestCase {
         XCTAssertEqual(
             rewritten,
             "#bibliography((\"../refs.bib\", \"../../more.bib\", \"/root.bib\", \"~/home.bib\", \"https://example.com/y.bib\"), title: [References])")
+    }
+
+    /// A CSL file is a path; a built-in style name is not. Typst tells them
+    /// apart by the `.csl` extension, and so does the rewriter.
+    func testBibliographyAndCiteStyleFileIsRebasedButBuiltInStyleNameIsNot() {
+        let content = """
+        #bibliography("refs.bib", style: "apa.csl")
+        #set cite(style: "ieee")
+        #set cite(style: "chinese-gb7714-2005-numeric")
+        #set cite(style: "gb7714.csl")
+        #cite(<key>, style: "apa.csl")
+        """
+        let rewritten = TypstCompiler.rewriteDataLoads(in: content, relativePrefix: "../")
+        let expected = """
+        #bibliography("../refs.bib", style: "../apa.csl")
+        #set cite(style: "ieee")
+        #set cite(style: "chinese-gb7714-2005-numeric")
+        #set cite(style: "../gb7714.csl")
+        #cite(<key>, style: "../apa.csl")
+        """
+        XCTAssertEqual(rewritten, expected)
+    }
+
+    // MARK: - Code highlighting files
+
+    func testRawThemeAndSyntaxesAreRebased() {
+        let content = """
+        #set raw(theme: "assets/light.tmTheme")
+        #set raw(syntaxes: "assets/lang.sublime-syntax")
+        #set raw(syntaxes: ("assets/a.sublime-syntax", "assets/b.xml"), theme: "assets/dark.tmTheme")
+        #show raw.where(block: true): set raw(theme: "assets/block.tmTheme")
+        """
+        let rewritten = TypstCompiler.rewriteDataLoads(in: content, relativePrefix: "../")
+        let expected = """
+        #set raw(theme: "../assets/light.tmTheme")
+        #set raw(syntaxes: "../assets/lang.sublime-syntax")
+        #set raw(syntaxes: ("../assets/a.sublime-syntax", "../assets/b.xml"), theme: "../assets/dark.tmTheme")
+        #show raw.where(block: true): set raw(theme: "../assets/block.tmTheme")
+        """
+        XCTAssertEqual(rewritten, expected)
+    }
+
+    /// A `)` inside a string must not end the argument list, or a path after
+    /// it would be missed.
+    func testNamedPathAfterAStringContainingParenthesisIsRebased() {
+        let rewritten = TypstCompiler.rewriteDataLoads(
+            in: "#set raw(syntaxes: \"a (short) name.sublime-syntax\", theme: \"dark.tmTheme\")",
+            relativePrefix: "../")
+        XCTAssertEqual(
+            rewritten,
+            "#set raw(syntaxes: \"../a (short) name.sublime-syntax\", theme: \"../dark.tmTheme\")")
+    }
+
+    /// `theme:` and `style:` are ordinary argument names elsewhere: only the
+    /// calls whose definition makes them paths are rewritten.
+    func testSameArgumentNamesInOtherCallsAreNotTouched() {
+        let content = """
+        #let card(theme: "dark") = rect(fill: black, card)
+        #card(theme: "light")
+        #set heading(style: "modern")
+        #raw("just code")
+        #raw("code", block: true)
+        """
+        XCTAssertEqual(TypstCompiler.rewriteDataLoads(in: content, relativePrefix: "../"), content)
     }
 
     // MARK: - Through the shared rewriter
@@ -147,6 +231,82 @@ final class DataLoadPathRewriterTests: XCTestCase {
         XCTAssertEqual(rewritten, "#import \"../lib.typ\"\n#include \"../part.typ\"\n#image(\"../hero.png\")")
     }
 
+    /// `../` is relative to the *source* file and is rebased like any other
+    /// relative path, so it names the same file Typst would. With the root at
+    /// the document's folder that is usually an escape error — the same one
+    /// the `typst` CLI gives — but with OS-temp storage the root is widened,
+    /// and there the un-rewritten path simply pointed nowhere.
+    func testRewriteRelativeImportsRebasesParentRelativeImportsAndImages() async {
+        let compiler = TypstCompiler()
+        let content = "#import \"../lib.typ\"\n#image(\"../pics/hero.png\")"
+
+        let nested = await compiler.rewriteRelativeImports(
+            in: content, sourceDirectory: project.appendingPathComponent("chapters"), tempDirectory: temp)
+        XCTAssertEqual(nested, "#import \"../chapters/../lib.typ\"\n#image(\"../chapters/../pics/hero.png\")")
+
+        let osTemp = URL(fileURLWithPath: "/private/var/folders/ab/T/TypstEdit/0123456789abcdef/build")
+        let chapters = project.appendingPathComponent("chapters")
+        let widened = await compiler.rewriteRelativeImports(
+            in: content, sourceDirectory: chapters, tempDirectory: osTemp)
+        // The long way round, from the OS-temp scratch folder back to `chapters/`.
+        let back = TypstCompiler.relativePath(from: osTemp, to: chapters) + "/"
+        XCTAssertEqual(widened, "#import \"\(back)../lib.typ\"\n#image(\"\(back)../pics/hero.png\")")
+    }
+
+    // MARK: - Hint for paths the rewriter cannot see
+
+    /// A path assembled at runtime is invisible to the rewrite; when Typst
+    /// then looks next to the shadow copy, the issue says why and how to
+    /// write the path so it can be followed.
+    func testLookupInsideTheShadowFolderExplainsItself() async throws {
+        let compiler = TypstCompiler()
+        let shadowDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DataLoadHint-\(UUID().uuidString)/temp")
+        try FileManager.default.createDirectory(at: shadowDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: shadowDir.deletingLastPathComponent()) }
+        compiler.setDiagnosticDocumentForTesting(fileName: "cv.typ.preview.typ")
+        compiler.setShadowURLForTesting(shadowDir.appendingPathComponent("cv.typ.preview.typ"))
+
+        compiler.feedWatchOutputForTesting("""
+        compiling ...
+        [10:00:00] compiled with errors
+        error: file not found (searched at \(shadowDir.path)/lang.toml)
+          ┌─ cv.typ.preview.typ:2:23
+          │
+        2 │ #let lang-data = toml(name)
+          │                       ^^^^
+
+        """ + "\n")
+        try await Task.sleep(nanoseconds: 700_000_000)
+
+        let hints = compiler.errors.first?.hints ?? []
+        XCTAssertTrue(hints.contains { $0.contains("next to that copy") }, "hints: \(hints)")
+        XCTAssertTrue(hints.contains { $0.contains("`path(\"lang.toml\")`") }, "hints: \(hints)")
+    }
+
+    /// A file that is simply missing is looked up next to the document (the
+    /// reference was rebased), and must keep the plain explanation.
+    func testLookupOutsideTheShadowFolderGetsNoHint() async throws {
+        let compiler = TypstCompiler()
+        let shadowDir = URL(fileURLWithPath: "/Users/example/project/temp")
+        compiler.setDiagnosticDocumentForTesting(fileName: "cv.typ.preview.typ")
+        compiler.setShadowURLForTesting(shadowDir.appendingPathComponent("cv.typ.preview.typ"))
+
+        compiler.feedWatchOutputForTesting("""
+        compiling ...
+        [10:00:00] compiled with errors
+        error: file not found (searched at /Users/example/project/missing.toml)
+          ┌─ cv.typ.preview.typ:2:23
+          │
+        2 │ #let lang-data = toml("missing.toml")
+          │                       ^^^^^^^^^^^^^
+
+        """ + "\n")
+        try await Task.sleep(nanoseconds: 700_000_000)
+
+        XCTAssertEqual(compiler.errors.first?.hints ?? [], [])
+    }
+
     // MARK: - End-to-end
 
     /// The user's document: a `.typ` file that reads a sibling `lang.toml`.
@@ -164,30 +324,11 @@ final class DataLoadPathRewriterTests: XCTestCase {
     }
 
     private func assertSiblingTomlCompiles(storeTempInProject: Bool) async throws {
-        let fm = FileManager.default
-        let base = fm.temporaryDirectory.appendingPathComponent("DataLoadE2E-\(UUID().uuidString)")
-        let project = base.appendingPathComponent("project")
-        try fm.createDirectory(at: project, withIntermediateDirectories: true)
-        defer {
-            AppTempDirectoryManager.clear(for: project)
-            try? fm.removeItem(at: base)
-        }
-
-        let configDir = project.appendingPathComponent(ProjectSettingsManager.dotFolderName)
-        try fm.createDirectory(at: configDir, withIntermediateDirectories: true)
-        try #"{"storeTempInProject": \#(storeTempInProject)}"#.write(
-            to: configDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
-        XCTAssertEqual(
-            ProjectSettingsManager.effectiveStoreTempInProject(for: project), storeTempInProject,
-            "the fixture must select the storage the test is about")
-
-        try "greeting = \"Hello from lang.toml\"\n".write(
-            to: project.appendingPathComponent("lang.toml"), atomically: true, encoding: .utf8)
+        let (project, original) = try fixtureProject(storeTempInProject: storeTempInProject)
         let source = """
         #let lang-data = toml("lang.toml")
         #lang-data.greeting
         """
-        let original = project.appendingPathComponent("cv.typ")
         try source.write(to: original, atomically: true, encoding: .utf8)
 
         let result = await TypstCompiler().compileClean(
@@ -199,5 +340,137 @@ final class DataLoadPathRewriterTests: XCTestCase {
             "the data file must be found next to the source, not next to the shadow copy")
         let pdf = try XCTUnwrap(result.pdfURL)
         XCTAssertGreaterThan((try? Data(contentsOf: pdf))?.count ?? 0, 100)
+    }
+
+    /// The runtime-assembled path, written the way Typst 0.15 allows: the
+    /// `path` literal is rebased, so the variable carries the real location.
+    func testCompileFollowsAPathBuiltFromAVariable() async throws {
+        let (project, original) = try fixtureProject(storeTempInProject: true)
+        let source = """
+        #let lang-file = path("lang.toml")
+        #let lang-data = toml(lang-file)
+        #lang-data.greeting
+        """
+        try source.write(to: original, atomically: true, encoding: .utf8)
+
+        let result = await TypstCompiler().compileClean(
+            content: source, fileExtension: "typ", originalFileURL: original, projectRoot: project)
+
+        XCTAssertTrue(result.success, result.error ?? "")
+    }
+
+    /// Everything that takes a path as a *named* argument, plus the qualified
+    /// `pdf.attach` and a `path` literal, compiled from a shadow copy: a
+    /// bibliography with its own CSL file, a citation style file, a code
+    /// highlighting theme and syntax definition, and a PDF attachment.
+    func testCompileWithNamedPathArgumentsAndQualifiedCalls() async throws {
+        let (project, original) = try fixtureProject(storeTempInProject: true)
+        let fm = FileManager.default
+        try "#let greeting = [Hello]".write(
+            to: project.appendingPathComponent("lib.typ"), atomically: true, encoding: .utf8)
+        try "@book{k1, title={A Title}}\n".write(
+            to: project.appendingPathComponent("refs.bib"), atomically: true, encoding: .utf8)
+        // A minimal valid CSL style.
+        try """
+        <?xml version="1.0" encoding="utf-8"?>
+        <style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" class="in-text">
+          <info><title>Minimal</title><id>minimal</id><updated>2020-01-01T00:00:00+00:00</updated></info>
+          <citation><layout><text variable="title"/></layout></citation>
+          <bibliography><layout><text variable="title"/></layout></bibliography>
+        </style>
+        """.write(to: project.appendingPathComponent("minimal.csl"), atomically: true, encoding: .utf8)
+        // A minimal valid TextMate theme and syntax definition — placeholders
+        // are rejected by Typst ("failed to parse theme"), which would hide
+        // whether the paths were found.
+        try """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0">
+        <dict>
+          <key>name</key><string>Minimal</string>
+          <key>settings</key>
+          <array>
+            <dict>
+              <key>settings</key>
+              <dict>
+                <key>background</key><string>#FFFFFF</string>
+                <key>foreground</key><string>#000000</string>
+              </dict>
+            </dict>
+          </array>
+        </dict>
+        </plist>
+        """.write(to: project.appendingPathComponent("theme.tmTheme"), atomically: true, encoding: .utf8)
+        try """
+        %YAML 1.2
+        ---
+        name: Minimal
+        scope: source.min
+        contexts:
+          main:
+            - match: '\\bword\\b'
+              scope: keyword.min
+            - match: '.'
+              scope: text.min
+        """.write(to: project.appendingPathComponent("lang.sublime-syntax"), atomically: true, encoding: .utf8)
+        try "invoice".write(
+            to: project.appendingPathComponent("invoice.xml"), atomically: true, encoding: .utf8)
+
+        let source = """
+        #import "lib.typ": greeting
+        #set cite(style: "minimal.csl")
+        #set raw(theme: "theme.tmTheme", syntaxes: "lang.sublime-syntax")
+        #let lang-data = toml(path("lang.toml"))
+        #bibliography("refs.bib", style: "minimal.csl")
+        #greeting — #lang-data.greeting
+        #cite(<k1>)
+        ```min
+        word other
+        ```
+        #pdf.attach("invoice.xml", mime-type: "application/xml", description: "Invoice")
+        """
+        try source.write(to: original, atomically: true, encoding: .utf8)
+
+        let result = await TypstCompiler().compileClean(
+            content: source, fileExtension: "typ", originalFileURL: original, projectRoot: project)
+
+        XCTAssertTrue(result.success, result.error ?? "")
+        XCTAssertFalse((result.error ?? "").contains("file not found"), result.error ?? "")
+    }
+
+    /// The project root is the open document's own folder — Typst's default,
+    /// so a document cannot reach into a parent folder with `../`, here any
+    /// more than with the `typst` CLI. The error then says how to write the
+    /// path instead.
+    func testEscapeOfTheDocumentFolderIsExplained() {
+        let error = TypstError(line: 1, message: "path `\"../../lib.typ\"` would escape the project root")
+        let explanation = TypstErrorExplainer.explanation(for: error)
+        XCTAssertNotNil(explanation)
+        XCTAssertTrue(explanation?.contains("`toml(\"lang.toml\")`, not `toml(\"../lang.toml\")`") == true, explanation ?? "")
+    }
+
+    // MARK: - Fixtures
+
+    /// A throwaway project with `.typstedit/config.json` selecting the scratch
+    /// storage, `lang.toml` next to the document, and the document's URL.
+    private func fixtureProject(storeTempInProject: Bool) throws -> (project: URL, document: URL) {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("DataLoadE2E-\(UUID().uuidString)")
+        let project = base.appendingPathComponent("project")
+        try fm.createDirectory(at: project, withIntermediateDirectories: true)
+        let configDir = project.appendingPathComponent(ProjectSettingsManager.dotFolderName)
+        try fm.createDirectory(at: configDir, withIntermediateDirectories: true)
+        try #"{"storeTempInProject": \#(storeTempInProject)}"#.write(
+            to: configDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(
+            ProjectSettingsManager.effectiveStoreTempInProject(for: project), storeTempInProject,
+            "the fixture must select the storage the test is about")
+        try "greeting = \"Hello from lang.toml\"\n".write(
+            to: project.appendingPathComponent("lang.toml"), atomically: true, encoding: .utf8)
+
+        addTeardownBlock {
+            AppTempDirectoryManager.clear(for: project)
+            try? fm.removeItem(at: base)
+        }
+        return (project, project.appendingPathComponent("cv.typ"))
     }
 }

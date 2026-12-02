@@ -138,6 +138,9 @@ enum TypstErrorExplainer {
         if msg.contains("does not exist in the document") {
             return "This reference points to a label that is not defined. Add the label (for example `<intro>`) after a heading or figure, or fix the spelling."
         }
+        if msg.contains("would escape the project root") {
+            return #"A path starting with `../` leaves the folder of this document, which Typst treats as the project root. Write the path relative to the document instead — `toml("lang.toml")`, not `toml("../lang.toml")`: TypstEdit already points relative paths at the document's folder, for `#import`, `image(…)` and every data-loading function alike."#
+        }
         if msg.hasPrefix("file not found") {
             return "Typst can't find this file. Relative paths start from this document's folder; paths that begin with `/` start from the project root. Check the name, extension and upper/lower case."
         }
