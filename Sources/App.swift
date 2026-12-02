@@ -994,7 +994,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Marks `root` as being opened now, so a second request for the same
     /// folder in the same instant cannot open a second window.
     private func claimProject(_ root: URL) {
-        pendingProjectClaims[root] = Date()
+        let claimedAt = Date()
+        pendingProjectClaims[root] = claimedAt
+        watchProjectClaim(root, claimedAt: claimedAt)
+    }
+
+    /// Ends the claim the moment a window reports `root` as its project.
+    ///
+    /// Without this, a claim was only dropped by the next open request, and
+    /// only if the folder was still open then. Open a note, close the window
+    /// and reopen the note within the timeout, and the old claim was still
+    /// there while the folder was no longer open: the open was rejected as
+    /// "already being opened" and nothing happened.
+    private func watchProjectClaim(_ root: URL, claimedAt: Date) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, self.pendingProjectClaims[root] == claimedAt else { return }
+            if self.isProjectOpen(root) || Date().timeIntervalSince(claimedAt) > Self.projectClaimTimeout {
+                self.pendingProjectClaims.removeValue(forKey: root)
+            } else {
+                self.watchProjectClaim(root, claimedAt: claimedAt)
+            }
+        }
     }
 
     /// Releases the claim when the open was cancelled (save warning kept

@@ -70,11 +70,42 @@ struct ContentView: View {
     /// window reacts to broadcast `.menuCommand` notifications (see
     /// `shouldHandleMenuCommand`).
     @State private var hostingWindow: NSWindow?
-    /// True while the window animates from the welcome screen's size to the
-    /// full work area for the first document being opened. The welcome screen
-    /// stays up for that moment (`isShowingWelcome`) so the document is laid
-    /// out once, at its final size, instead of snapping from small to large.
-    @State private var isStretchingForOpen = false
+    /// Keeps the welcome screen up while the window animates from its size to
+    /// the full work area for the first document being opened (see
+    /// `isShowingWelcome`), so the document is laid out once, at its final
+    /// size, instead of snapping from small to large.
+    ///
+    /// A reference type, like `WindowRole`: the animation-completion and
+    /// deadline closures that end the hold must act on the live value, not on
+    /// a copy of this view captured when they were scheduled. A copy that
+    /// never saw the hold end left the welcome screen up over the already
+    /// open document, with every button seemingly dead.
+    @MainActor
+    private final class StretchHold: ObservableObject {
+        @Published private(set) var isActive = false
+        private var deadline: DispatchWorkItem?
+
+        /// Starts the hold. It ends by itself after `maxDuration` whatever
+        /// happens to the animation, so it can never outlive that.
+        func begin(maxDuration: TimeInterval) {
+            deadline?.cancel()
+            isActive = true
+            let item = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated { self?.end() }
+            }
+            deadline = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + maxDuration, execute: item)
+        }
+
+        /// Ends the hold; the welcome screen crossfades into the document.
+        func end() {
+            deadline?.cancel()
+            deadline = nil
+            guard isActive else { return }
+            withAnimation(.easeInOut(duration: 0.2)) { isActive = false }
+        }
+    }
+    @StateObject private var stretchHold = StretchHold()
     @State private var recoveryContentToRestore: String?
     @EnvironmentObject var themeManager: ThemeManager
 
@@ -338,12 +369,13 @@ struct ContentView: View {
     /// size, instead of snapping from small to large.
     ///
     /// The resize animates over the welcome screen, which is light enough to
-    /// re-layout every frame without stutter; `isStretchingForOpen` keeps that
-    /// screen up until the animation ends (see `isShowingWelcome`). A window
-    /// that already fills (or overflows) the screen keeps its frame and shows
-    /// the document straight away.
+    /// re-layout every frame without stutter; `stretchHold` keeps that screen
+    /// up until the animation ends, or its deadline passes (see
+    /// `isShowingWelcome`). A window that already fills (or overflows) the
+    /// screen keeps its frame and shows the document straight away.
     private func stretchWindowToScreen() {
-        guard let window = hostingWindow,
+        guard !windowRole.isDuplicate,
+              let window = hostingWindow,
               AppDelegate.shared?.isRejectedDuplicate(window) != true,
               !window.styleMask.contains(.fullScreen),
               let screen = window.screen ?? NSScreen.main else { return }
@@ -356,28 +388,16 @@ struct ContentView: View {
         }
 
         let duration: TimeInterval = 0.3
-        isStretchingForOpen = true
+        let hold = stretchHold
+        hold.begin(maxDuration: duration + 0.3)
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = duration
             context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             window.animator().setFrame(target, display: true)
         }, completionHandler: {
             // AppKit calls this on the main thread once the frame animation ends.
-            MainActor.assumeIsolated { revealDocumentAfterStretch() }
+            MainActor.assumeIsolated { hold.end() }
         })
-        // Insurance against a completion that never arrives (the animation
-        // cut short): the document must not stay hidden behind the welcome.
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.5) {
-            revealDocumentAfterStretch()
-        }
-    }
-
-    /// Ends the welcome-screen hold once the window has finished growing. The
-    /// animated change crossfades the welcome screen into the document (the
-    /// default opacity transition), which is already at its final size.
-    private func revealDocumentAfterStretch() {
-        guard isStretchingForOpen else { return }
-        withAnimation(.easeInOut(duration: 0.2)) { isStretchingForOpen = false }
     }
 
     @ViewBuilder
@@ -388,7 +408,11 @@ struct ContentView: View {
                 // The first document is replacing the welcome screen: grow
                 // the window to the full work area first, over the welcome
                 // screen, then reveal the document (see `stretchWindowToScreen`).
-                if !isWelcome { stretchWindowToScreen() }
+                if isWelcome {
+                    stretchHold.end()
+                } else {
+                    stretchWindowToScreen()
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: .openStandaloneFile)) { notification in
                 let isMain = (self.editorController === AppDelegate.shared?.editorController)
@@ -745,9 +769,6 @@ struct ContentView: View {
                         AppDelegate.shared?.openRecent(file, preferring: editorController)
                     })
                     .background(themeManager.mainBackground)
-                    // Mid-stretch, the document is already loading behind the
-                    // welcome screen; a click now would open a second file.
-                    .allowsHitTesting(!isStretchingForOpen)
                 } else {
                     documentLayout
                 }
@@ -812,7 +833,7 @@ struct ContentView: View {
     /// held up while the window stretches to full size for the document that
     /// is already loading behind it (see `stretchWindowToScreen`).
     private var isShowingWelcome: Bool {
-        isWelcomeScreen || isStretchingForOpen
+        isWelcomeScreen || stretchHold.isActive
     }
 
     /// A document (saved or unsaved) is open in the editor/preview area.
