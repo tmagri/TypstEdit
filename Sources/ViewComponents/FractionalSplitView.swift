@@ -147,7 +147,22 @@ final class FractionalCustomSplitView: CustomSplitView {
         super.resizeSubviews(withOldSize: oldSize)
         guard let position = pendingDividerPosition, bounds.width > 0, subviews.count >= 2 else { return }
         pendingDividerPosition = nil
-        // Never starve the content pane if the window is very narrow.
-        setPosition(min(position, bounds.width - 100), ofDividerAt: 0)
+        applyDividerPosition(position)
+    }
+
+    /// `setPosition(ofDividerAt:)` must not run inside a resize pass: the
+    /// in-flight layout reverts it, the panes fall back to an even split, and
+    /// the leading pane's holding priority then keeps that wrong width (seen
+    /// as the sidebar snapping to half the window when a welcome-screen
+    /// window stretched while this position was still pending). Applying it
+    /// on the next run-loop tick lands after the pass has finished, and the
+    /// holding priority keeps the width from there on.
+    private func applyDividerPosition(_ position: CGFloat) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.pendingDividerPosition == nil,
+                  self.bounds.width > 0, self.subviews.count >= 2 else { return }
+            // Never starve the content pane if the window is very narrow.
+            self.setPosition(min(position, self.bounds.width - 100), ofDividerAt: 0)
+        }
     }
 }

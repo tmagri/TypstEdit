@@ -70,6 +70,11 @@ struct ContentView: View {
     /// window reacts to broadcast `.menuCommand` notifications (see
     /// `shouldHandleMenuCommand`).
     @State private var hostingWindow: NSWindow?
+    /// True while the window animates from the welcome screen's size to the
+    /// full work area for the first document being opened. The welcome screen
+    /// stays up for that moment (`isShowingWelcome`) so the document is laid
+    /// out once, at its final size, instead of snapping from small to large.
+    @State private var isStretchingForOpen = false
     @State private var recoveryContentToRestore: String?
     @EnvironmentObject var themeManager: ThemeManager
 
@@ -328,17 +333,51 @@ struct ContentView: View {
     /// A window lands on the welcome screen at that screen's small natural
     /// size, and SwiftUI keeps that frame when the first document replaces
     /// the welcome layout. Stretch the window to the screen's visible frame
-    /// instead — the green zoom button's resize, not native full screen. A
-    /// window that already fills (or overflows) the screen keeps its frame.
+    /// first — the green zoom button's resize, not native full screen — and
+    /// only then let the document appear, so it is laid out once, at its final
+    /// size, instead of snapping from small to large.
+    ///
+    /// The resize animates over the welcome screen, which is light enough to
+    /// re-layout every frame without stutter; `isStretchingForOpen` keeps that
+    /// screen up until the animation ends (see `isShowingWelcome`). A window
+    /// that already fills (or overflows) the screen keeps its frame and shows
+    /// the document straight away.
     private func stretchWindowToScreen() {
-        guard let window = hostingWindow else { return }
-        // A rejected duplicate main window is on its way out; leave it alone.
-        if AppDelegate.shared?.isRejectedDuplicate(window) == true { return }
-        guard !window.styleMask.contains(.fullScreen) else { return }
-        guard let screen = window.screen ?? NSScreen.main else { return }
+        guard let window = hostingWindow,
+              AppDelegate.shared?.isRejectedDuplicate(window) != true,
+              !window.styleMask.contains(.fullScreen),
+              let screen = window.screen ?? NSScreen.main else { return }
         let target = screen.visibleFrame
         guard window.frame.width < target.width || window.frame.height < target.height else { return }
-        window.setFrame(target, display: true, animate: window.isVisible)
+        // Off screen (hidden, miniaturized): nothing to animate over.
+        guard window.isVisible else {
+            window.setFrame(target, display: false, animate: false)
+            return
+        }
+
+        let duration: TimeInterval = 0.3
+        isStretchingForOpen = true
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = duration
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            window.animator().setFrame(target, display: true)
+        }, completionHandler: {
+            // AppKit calls this on the main thread once the frame animation ends.
+            MainActor.assumeIsolated { revealDocumentAfterStretch() }
+        })
+        // Insurance against a completion that never arrives (the animation
+        // cut short): the document must not stay hidden behind the welcome.
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.5) {
+            revealDocumentAfterStretch()
+        }
+    }
+
+    /// Ends the welcome-screen hold once the window has finished growing. The
+    /// animated change crossfades the welcome screen into the document (the
+    /// default opacity transition), which is already at its final size.
+    private func revealDocumentAfterStretch() {
+        guard isStretchingForOpen else { return }
+        withAnimation(.easeInOut(duration: 0.2)) { isStretchingForOpen = false }
     }
 
     @ViewBuilder
@@ -346,9 +385,9 @@ struct ContentView: View {
         content
             .onChange(of: selectedFile) { newValue in handleFileSelectionChange(newValue: newValue) }
             .onChange(of: isWelcomeScreen) { isWelcome in
-                // Opening the first document from the welcome screen replaces
-                // that small layout with the editor, so stretch the window to
-                // the screen (see `stretchWindowToScreen`).
+                // The first document is replacing the welcome screen: grow
+                // the window to the full work area first, over the welcome
+                // screen, then reveal the document (see `stretchWindowToScreen`).
                 if !isWelcome { stretchWindowToScreen() }
             }
             .onReceive(NotificationCenter.default.publisher(for: .openStandaloneFile)) { notification in
@@ -701,11 +740,14 @@ struct ContentView: View {
     private var mainLayout: some View {
         VStack(spacing: 0) {
             Group {
-               if isWelcomeScreen {
+                if isShowingWelcome {
                     WelcomeView(model: fileSystem, onOpen: { file in
                         AppDelegate.shared?.openRecent(file, preferring: editorController)
                     })
                     .background(themeManager.mainBackground)
+                    // Mid-stretch, the document is already loading behind the
+                    // welcome screen; a click now would open a second file.
+                    .allowsHitTesting(!isStretchingForOpen)
                 } else {
                     documentLayout
                 }
@@ -764,6 +806,13 @@ struct ContentView: View {
     /// still spans the window.
     private var isWelcomeScreen: Bool {
         fileSystem.currentFolder == nil && !fileSystem.isNewUnsavedFile && selectedFile == nil
+    }
+
+    /// What the window shows as its welcome screen: the real one, or the one
+    /// held up while the window stretches to full size for the document that
+    /// is already loading behind it (see `stretchWindowToScreen`).
+    private var isShowingWelcome: Bool {
+        isWelcomeScreen || isStretchingForOpen
     }
 
     /// A document (saved or unsaved) is open in the editor/preview area.
@@ -884,7 +933,7 @@ struct ContentView: View {
             // Sidebar and its panels belong to the document workspace, which
             // the welcome screen replaces with recent files. Hide them there
             // rather than show toggles that would have nothing to reveal.
-            if !isWelcomeScreen {
+            if !isShowingWelcome {
                 Button(action: {
                     withAnimation {
                         editorController.isSidebarVisible.toggle()
@@ -973,7 +1022,7 @@ struct ContentView: View {
 
             // AI Chat and Calculator are sidebar panels, not document views:
             // they stay reachable whatever the editor is showing.
-            if !isWelcomeScreen {
+            if !isShowingWelcome {
                 if aiSettings.chatEnabled {
                     Button(action: {
                         withAnimation { editorController.toggleAIChatPanel() }
