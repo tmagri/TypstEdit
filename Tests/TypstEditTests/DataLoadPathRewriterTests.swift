@@ -437,15 +437,219 @@ final class DataLoadPathRewriterTests: XCTestCase {
         XCTAssertFalse((result.error ?? "").contains("file not found"), result.error ?? "")
     }
 
-    /// The project root is the open document's own folder — Typst's default,
-    /// so a document cannot reach into a parent folder with `../`, here any
-    /// more than with the `typst` CLI. The error then says how to write the
-    /// path instead.
+    /// A document nested one folder below the project root: `../` reaches data
+    /// outside the document's own folder, the way every real project with a
+    /// `src/` folder is laid out (e.g. `src/resume.typ` reading
+    /// `toml("../data/profile.toml")`). Before root scoping the shadow copy
+    /// compiled with the root at `src/`, and the rebased `../../lang.toml`
+    /// escaped it ("path would escape the project root") even though the same
+    /// document compiles fine from the project root with the plain `typst` CLI.
+    func testCompileFromANestedFolderReachesParentData() async throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("DataLoadNested-\(UUID().uuidString)")
+        let project = base.appendingPathComponent("project")
+        let src = project.appendingPathComponent("src")
+        try fm.createDirectory(at: src, withIntermediateDirectories: true)
+        let configDir = project.appendingPathComponent(ProjectSettingsManager.dotFolderName)
+        try fm.createDirectory(at: configDir, withIntermediateDirectories: true)
+        try #"{"storeTempInProject": true}"#.write(
+            to: configDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try "greeting = \"Hello from lang.toml\"\n".write(
+            to: project.appendingPathComponent("lang.toml"), atomically: true, encoding: .utf8)
+        let original = src.appendingPathComponent("cv.typ")
+        addTeardownBlock {
+            AppTempDirectoryManager.clear(for: project)
+            try? fm.removeItem(at: base)
+        }
+
+        let source = "#let lang-data = toml(\"../lang.toml\")\n#lang-data.greeting\n"
+        try source.write(to: original, atomically: true, encoding: .utf8)
+
+        let result = await TypstCompiler().compileClean(
+            content: source, fileExtension: "typ", originalFileURL: original, projectRoot: project)
+
+        XCTAssertTrue(result.success, result.error ?? "")
+        XCTAssertFalse(
+            (result.error ?? "").contains("lang.toml"),
+            "the data file must be found next to the source, not next to the shadow copy")
+    }
+
+    /// The live-preview path itself: `updateContent` starts a `typst watch`
+    /// on the shadow copy, and with the root anchored at the project the
+    /// nested document's `../` reference compiles to a real PDF with no
+    /// diagnostics — the same chain the editor's preview runs.
+    func testPreviewWatchCompilesANestedDocumentReachingParentData() async throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("DataLoadWatch-\(UUID().uuidString)")
+        let project = base.appendingPathComponent("project")
+        let src = project.appendingPathComponent("src")
+        try fm.createDirectory(at: src, withIntermediateDirectories: true)
+        let configDir = project.appendingPathComponent(ProjectSettingsManager.dotFolderName)
+        try fm.createDirectory(at: configDir, withIntermediateDirectories: true)
+        try #"{"storeTempInProject": true}"#.write(
+            to: configDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try "greeting = \"Hello from lang.toml\"\n".write(
+            to: project.appendingPathComponent("lang.toml"), atomically: true, encoding: .utf8)
+        let original = src.appendingPathComponent("cv.typ")
+        addTeardownBlock {
+            AppTempDirectoryManager.clear(for: project)
+            try? fm.removeItem(at: base)
+        }
+
+        let source = "#let lang-data = toml(\"../lang.toml\")\n#lang-data.greeting\n"
+        try source.write(to: original, atomically: true, encoding: .utf8)
+
+        let compiler = TypstCompiler()
+        defer { compiler.cleanUp() }
+        await compiler.updateContent(
+            source: source, fileURL: original, projectRoot: project)
+
+        // The watch compiles asynchronously; wait for the PDF to appear and
+        // the diagnostic batch to settle (a failure publishes quickly, so a
+        // quiet window after the PDF means success).
+        let deadline = Date().addingTimeInterval(15)
+        while Date() < deadline {
+            if let pdf = compiler.currentShadowPDFURL,
+               FileManager.default.fileExists(atPath: pdf.path),
+               (try? Data(contentsOf: pdf))?.count ?? 0 > 100,
+               compiler.errors.isEmpty {
+                break
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+
+        let pdf = try XCTUnwrap(compiler.currentShadowPDFURL, "the watch never produced a PDF path")
+        let size = (try? Data(contentsOf: pdf))?.count ?? 0
+        XCTAssertGreaterThan(size, 100, "the shadow PDF was never written")
+        XCTAssertTrue(compiler.errors.isEmpty, "preview diagnostics: \(compiler.errors.map(\.message))")
+    }
+
+    /// The export path (the same one behind File → Export): a nested document
+    /// whose `../` reference must resolve now that the export anchors the
+    /// root at the project (see `rootAnchor(forDocumentIn:)`).
+    func testExportFromANestedFolderReachesParentData() async throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("DataLoadExport-\(UUID().uuidString)")
+        let project = base.appendingPathComponent("project")
+        let src = project.appendingPathComponent("src")
+        try fm.createDirectory(at: src, withIntermediateDirectories: true)
+        let configDir = project.appendingPathComponent(ProjectSettingsManager.dotFolderName)
+        try fm.createDirectory(at: configDir, withIntermediateDirectories: true)
+        try #"{"storeTempInProject": true}"#.write(
+            to: configDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try "greeting = \"Hello from lang.toml\"\n".write(
+            to: project.appendingPathComponent("lang.toml"), atomically: true, encoding: .utf8)
+        let original = src.appendingPathComponent("cv.typ")
+        let output = base.appendingPathComponent("cv.pdf")
+        addTeardownBlock {
+            AppTempDirectoryManager.clear(for: project)
+            try? fm.removeItem(at: base)
+        }
+
+        let source = "#let lang-data = toml(\"../lang.toml\")\n#lang-data.greeting\n"
+        let result = await TypstCompiler().exportFormatted(
+            content: source, fileExtension: "typ", originalFileURL: original,
+            outputURL: output, format: "pdf", projectRoot: project)
+
+        XCTAssertTrue(result.success, result.error ?? "")
+        XCTAssertGreaterThan((try? Data(contentsOf: output))?.count ?? 0, 100)
+    }
+
+    /// Root-absolute paths follow the `typst` CLI now that the root spans the
+    /// project: in a nested document, `/logo.png` means `<project>/logo.png`,
+    /// not `<document folder>/logo.png` (the old, CLI-divergent meaning).
+    /// Fails under the old file-folder anchor with "file not found".
+    func testCompileFromANestedFolderResolvesRootAbsolutePathsFromTheProject() async throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("DataLoadRootAbs-\(UUID().uuidString)")
+        let project = base.appendingPathComponent("project")
+        let src = project.appendingPathComponent("src")
+        try fm.createDirectory(at: src, withIntermediateDirectories: true)
+        let configDir = project.appendingPathComponent(ProjectSettingsManager.dotFolderName)
+        try fm.createDirectory(at: configDir, withIntermediateDirectories: true)
+        try #"{"storeTempInProject": true}"#.write(
+            to: configDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try "#set page(width: 60pt, height: 30pt, margin: 4pt)\n#rect(width: 100%, height: 100%, fill: rgb(\"#1d3f8b\"))\n".write(
+            to: project.appendingPathComponent("logo.typ"), atomically: true, encoding: .utf8)
+        let original = src.appendingPathComponent("cv.typ")
+        addTeardownBlock {
+            AppTempDirectoryManager.clear(for: project)
+            try? fm.removeItem(at: base)
+        }
+
+        let source = "#include \"/logo.typ\"\n"
+        try source.write(to: original, atomically: true, encoding: .utf8)
+
+        let result = await TypstCompiler().compileClean(
+            content: source, fileExtension: "typ", originalFileURL: original, projectRoot: project)
+
+        XCTAssertTrue(result.success, result.error ?? "")
+    }
+
+    /// The document's folder is the root only when there is no project around
+    /// it — Typst's default, so a stray document cannot reach into a parent
+    /// folder with `../`, any more than with the `typst` CLI. The error then
+    /// says how to write the path instead.
     func testEscapeOfTheDocumentFolderIsExplained() {
         let error = TypstError(line: 1, message: "path `\"../../lib.typ\"` would escape the project root")
         let explanation = TypstErrorExplainer.explanation(for: error)
         XCTAssertNotNil(explanation)
         XCTAssertTrue(explanation?.contains("`toml(\"lang.toml\")`, not `toml(\"../lang.toml\")`") == true, explanation ?? "")
+    }
+
+    // MARK: - Root scoping
+
+    /// The compile root spans the project when the document lives inside it,
+    /// so a nested document's `../` references resolve.
+    func testRootAnchorPrefersAProjectRootThatContainsTheDocument() {
+        let project = URL(fileURLWithPath: "/tmp/anchorcase/project")
+        let document = project.appendingPathComponent("src").appendingPathComponent("cv.typ")
+
+        let anchor = TypstCompiler.rootAnchor(forDocumentIn: document.deletingLastPathComponent(), projectRoot: project)
+
+        XCTAssertEqual(anchor.standardizedFileURL.path, project.standardizedFileURL.path)
+    }
+
+    /// A project root that does not contain the document is ignored — the
+    /// anchor never points somewhere the document is outside of.
+    func testRootAnchorIgnoresAProjectRootOutsideTheDocument() {
+        let document = URL(fileURLWithPath: "/tmp/anchorcase/standalone/doc.typ")
+        let unrelated = URL(fileURLWithPath: "/tmp/anchorcase/other-project")
+
+        let anchor = TypstCompiler.rootAnchor(forDocumentIn: document.deletingLastPathComponent(), projectRoot: unrelated)
+
+        XCTAssertEqual(anchor.standardizedFileURL.path, document.deletingLastPathComponent().standardizedFileURL.path)
+    }
+
+    /// Without an explicit project root, the nearest ancestor holding the
+    /// `.typstedit` marker is the project — a real project's `src/cv.typ`
+    /// gets the project folder as its root.
+    func testRootAnchorWalksUpToTheMarkedProjectFolder() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("AnchorWalk-\(UUID().uuidString)")
+        let project = base.appendingPathComponent("project")
+        let src = project.appendingPathComponent("src")
+        try fm.createDirectory(at: src, withIntermediateDirectories: true)
+        try fm.createDirectory(at: project.appendingPathComponent(ProjectSettingsManager.dotFolderName), withIntermediateDirectories: true)
+        addTeardownBlock { try? fm.removeItem(at: base) }
+
+        let anchor = TypstCompiler.rootAnchor(forDocumentIn: src, projectRoot: nil)
+
+        XCTAssertEqual(anchor.standardizedFileURL.resolvingSymlinksInPath().path, project.standardizedFileURL.resolvingSymlinksInPath().path)
+    }
+
+    /// No marker anywhere and no project window: the document folder stays
+    /// the root (today's behavior, Typst's CLI default).
+    func testRootAnchorFallsBackToTheDocumentFolder() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("AnchorFallback-\(UUID().uuidString)")
+        let nested = base.appendingPathComponent("deeply/nested/folder")
+        try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+        addTeardownBlock { try? fm.removeItem(at: base) }
+
+        let anchor = TypstCompiler.rootAnchor(forDocumentIn: nested, projectRoot: nil)
+
+        XCTAssertEqual(anchor.standardizedFileURL.resolvingSymlinksInPath().path, nested.standardizedFileURL.resolvingSymlinksInPath().path)
     }
 
     // MARK: - Fixtures

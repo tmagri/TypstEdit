@@ -27,3 +27,5 @@ LocalPackages/SwiftTerm/.build/index-build/arm64-apple-macosx/debug/index/db/v13
 LocalPackages/SwiftTerm/.build/index-build/arm64-apple-macosx/debug/index/db/v13/saved/lock.mdb
 LocalPackages/CSQLite/.build/index-build/*
 .build-xcode/*
+cv-sample/*
+Issue9-Sample/*

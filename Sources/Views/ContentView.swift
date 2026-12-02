@@ -2239,7 +2239,9 @@ struct ContentView: View {
                 }
 
                 guard shouldCompile else { return }
-                await compiler.updateContent(source: currentSource, fileURL: url)
+                await compiler.updateContent(
+                    source: currentSource, fileURL: url,
+                    projectRoot: self.editorController.projectRootURL)
             }
         }
         debounce.workItem = newWorkItem

@@ -623,6 +623,41 @@ class TypstCompiler: ObservableObject {
         return CompileRoot(url: root, isWidened: true)
     }
 
+    /// The project directory to anchor `--root` at for a document in
+    /// `documentDirectory`: the window's `projectRoot` when the document lives
+    /// inside it, otherwise the nearest ancestor holding TypstEdit's
+    /// `.typstedit` project marker, otherwise the document's own folder.
+    ///
+    /// A root at the document folder makes every real `src/`-style layout
+    /// fail: `toml("../data/profile.toml")` rebases correctly, then dies with
+    /// "path would escape the project root". Anchoring at the containing
+    /// project matches the `typst` CLI, where `--root` is the project and `…`
+    /// may climb to it.
+    nonisolated static func rootAnchor(forDocumentIn documentDirectory: URL, projectRoot: URL?) -> URL {
+        let document = documentDirectory.standardizedFileURL.resolvingSymlinksInPath()
+
+        // An explicit project root wins when it contains the document.
+        if let project = projectRoot?.standardizedFileURL.resolvingSymlinksInPath() {
+            let projectPath = project.path
+            let prefix = projectPath.hasSuffix("/") ? projectPath : projectPath + "/"
+            if document.path == projectPath || document.path.hasPrefix(prefix) {
+                return project
+            }
+        }
+
+        // Otherwise the nearest ancestor that is a TypstEdit project — its
+        // `.typstedit` folder is the same marker the file tree uses.
+        let manager = FileManager.default
+        var folder = document
+        while folder.pathComponents.count > 1 {
+            if manager.fileExists(atPath: folder.appendingPathComponent(ProjectSettingsManager.dotFolderName).path) {
+                return folder
+            }
+            folder.deleteLastPathComponent()
+        }
+        return document
+    }
+
     /// Rewrites root-absolute file references (`#import "/lib.typ"`,
     /// `#image("/logo.png")`) to paths relative to the shadow file.
     ///
@@ -669,7 +704,10 @@ class TypstCompiler: ObservableObject {
     }
     
     // Writes content to the shadow file. If watch is not running, starts it.
-    func updateContent(source: String, fileURL: URL) async {
+    /// `projectRoot` is the window's project folder when one is open; the
+    /// compile root then spans the whole project, so a nested document's
+    /// `../` references resolve (see `rootAnchor(forDocumentIn:)`).
+    func updateContent(source: String, fileURL: URL, projectRoot windowProjectRoot: URL? = nil) async {
         // New work: the watch is needed again (or still), so no idle stop.
         cancelIdleStop()
         await MainActor.run { self.isCompiling = true }
@@ -688,7 +726,7 @@ class TypstCompiler: ObservableObject {
         let shadowSourceURL = projectTempDir.appendingPathComponent("\(shadowStem).typ")
         let shadowPDFURL = projectTempDir.appendingPathComponent("\(shadowStem).pdf")
         
-        let projectRoot = workingDirectory
+        let projectRoot = Self.rootAnchor(forDocumentIn: workingDirectory, projectRoot: windowProjectRoot)
         let compileRoot = Self.compileRoot(projectRoot: projectRoot, shadowDirectory: projectTempDir)
         
         // Write content to shadow file
@@ -849,8 +887,10 @@ class TypstCompiler: ObservableObject {
             // Download web images and inject local paths before saving. Runs
             // after the rewriters so the injected filenames — relative to the
             // shadow file, which sits next to the downloads — are left alone.
+            // The document folder, not the root anchor: the images must land
+            // in the same temp folder as the shadow copy (and its cleanup).
             finalSource = await resolveWebImages(
-                in: finalSource, projectRoot: projectRoot, shadowDirectory: projectTempDir)
+                in: finalSource, projectRoot: workingDirectory, shadowDirectory: projectTempDir)
             
             let finalSourceToWrite = finalSource
             try await Task.detached {
@@ -2812,10 +2852,13 @@ class TypstCompiler: ObservableObject {
         // The shadow may sit outside the project (OS-temp storage): widen the
         // root to contain it and make `/…` references relative so they still
         // point at project files.
-        let compileRoot = Self.compileRoot(projectRoot: preferredDirectory, shadowDirectory: tempDir)
+        // Anchor the root at the containing project so a nested document's
+        // `../` references resolve (see `rootAnchor(forDocumentIn:)`).
+        let rootSource = Self.rootAnchor(forDocumentIn: preferredDirectory, projectRoot: projectRoot)
+        let compileRoot = Self.compileRoot(projectRoot: rootSource, shadowDirectory: tempDir)
         if compileRoot.isWidened {
             finalContent = Self.rewriteRootAbsolutePaths(
-                in: finalContent, projectRoot: preferredDirectory, shadowDirectory: tempDir)
+                in: finalContent, projectRoot: rootSource, shadowDirectory: tempDir)
         }
         finalContent = await resolveWebImages(
             in: finalContent, projectRoot: preferredDirectory, shadowDirectory: tempDir)
@@ -2901,7 +2944,9 @@ class TypstCompiler: ObservableObject {
         // The shadow may sit outside the project (OS-temp storage): widen the
         // root to contain it and make `/…` references relative so they still
         // point at project files.
-        let rootSource = preferredDirectory ?? projectRoot ?? tempDir
+        // Anchor the root at the containing project so a nested document's
+        // `../` references resolve (see `rootAnchor(forDocumentIn:)`).
+        let rootSource = Self.rootAnchor(forDocumentIn: preferredDirectory ?? tempDir, projectRoot: projectRoot)
         let compileRoot = Self.compileRoot(projectRoot: rootSource, shadowDirectory: tempDir)
         
         let pdfURL: URL

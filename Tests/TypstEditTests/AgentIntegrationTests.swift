@@ -37,6 +37,52 @@ final class AgentIntegrationTests: XCTestCase {
         XCTAssertFalse(names.contains("temp"), "leftover temp folder", file: file, line: line)
     }
 
+    // MARK: - Project-root default
+
+    /// `typst_check`/`typst_compile` default their root to the document's
+    /// folder unless told otherwise. With the `.typstedit` marker in the
+    /// tree the default instead spans the project, so a `src/`-style layout
+    /// compiles the same way the preview does — no explicit `root` needed.
+    func testNestedDocumentReachesParentDataWithoutAnExplicitRoot() async throws {
+        try requireTypst()
+        let project = workDir.appendingPathComponent("project")
+        let src = project.appendingPathComponent("src")
+        try FileManager.default.createDirectory(
+            at: project.appendingPathComponent(ProjectSettingsManager.dotFolderName), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        try "greeting = \"Hello from lang.toml\"\n".write(
+            to: project.appendingPathComponent("lang.toml"), atomically: true, encoding: .utf8)
+        let input = try write("project/src/cv.typ", "#let lang-data = toml(\"../lang.toml\")\n#lang-data.greeting\n")
+
+        var request = AgentCompileRequest()
+        request.inputPath = input.path
+        let result = await AgentCompileService.shared.compile(request)
+
+        XCTAssertTrue(result.success, result.summary)
+        XCTAssertEqual(
+            result.root,
+            project.standardizedFileURL.resolvingSymlinksInPath().path,
+            "the root must default to the marked project folder, not the document's own")
+        XCTAssertTrue(result.diagnostics.isEmpty, "diagnostics: \(result.diagnostics.map(\.message))")
+        try assertNoLeftovers()
+    }
+
+    /// Without the `.typstedit` marker the default stays the document's own
+    /// folder — the plain-`typst` behavior existing CLI consumers may rely on.
+    func testRootDefaultsToTheDocumentFolderWithoutAProjectMarker() async throws {
+        try requireTypst()
+        let nested = workDir.appendingPathComponent("deeply/nested")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let input = try write("deeply/nested/ok.typ", "= Hello\n\nWorld")
+
+        var request = AgentCompileRequest()
+        request.inputPath = input.path
+        let result = await AgentCompileService.shared.compile(request)
+
+        XCTAssertTrue(result.success, result.summary)
+        XCTAssertEqual(result.root, nested.standardizedFileURL.resolvingSymlinksInPath().path)
+    }
+
     // MARK: - Entry point routing
 
     func testOnlyKnownSubcommandsRunHeadless() {

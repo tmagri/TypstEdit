@@ -312,7 +312,7 @@ final class AgentCompileService {
             return fail("Nothing to compile: pass a file path or inline source.")
         }
 
-        let rootURL = (requestedRoot ?? sourceDirectory).standardizedFileURL
+        let rootURL = (requestedRoot ?? Self.nearestProjectAnchor(for: sourceDirectory)).standardizedFileURL
         result.root = rootURL.path
         guard sourceDirectory.standardizedFileURL.path.hasPrefix(rootURL.path) else {
             return fail("The document (\(sourceDirectory.path)) is not inside the project root (\(rootURL.path)). Use a root that contains the file.")
@@ -667,6 +667,26 @@ final class AgentCompileService {
         let url = expanded.hasPrefix("/") ? URL(fileURLWithPath: expanded) : base.appendingPathComponent(expanded)
         // Resolve /var → /private/var style links so reported paths are consistent.
         return url.standardizedFileURL.resolvingSymlinksInPath()
+    }
+
+    /// The nearest ancestor of `folder` that is a TypstEdit project (holds the
+    /// `.typstedit` marker folder), or `folder` itself when none does.
+    ///
+    /// `typst_check`/`typst_compile` default their `--root` to the document's
+    /// folder, which breaks the same `src/`-style layouts the preview used to
+    /// break on: `toml("../data/profile.toml")` escapes that root. Defaulting
+    /// to the project anchor keeps the tools' default in step with the
+    /// preview. An explicit `root` argument still wins.
+    nonisolated static func nearestProjectAnchor(for folder: URL) -> URL {
+        let manager = FileManager.default
+        var current = folder.standardizedFileURL.resolvingSymlinksInPath()
+        while current.pathComponents.count > 1 {
+            if manager.fileExists(atPath: current.appendingPathComponent(ProjectSettingsManager.dotFolderName).path) {
+                return current
+            }
+            current.deleteLastPathComponent()
+        }
+        return folder
     }
 
     nonisolated static func kind(forExtension ext: String) -> String {
