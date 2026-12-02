@@ -106,11 +106,16 @@ final class IndexRunCancellation: @unchecked Sendable {
 
 // MARK: - Reply payload
 
-/// One reply from the helper: the vectors in input order, or the error the
-/// helper reported. A plain struct rather than `Result`, so the payload can
-/// travel through continuations without wrapping `String` in an error type.
+/// One reply from the helper: the vectors in input order, the passages a PDF
+/// conversion produced, or the error the helper reported. A plain struct
+/// rather than `Result`, so the payload can travel through continuations
+/// without wrapping `String` in an error type.
 struct EmbeddingWorkerReply: Sendable {
-    var vectors: [[Float]?]
+    /// `nil` when the reply is not an embedding reply. A vector may be empty:
+    /// the wire format carries a failed embedding as an empty array, which
+    /// the embedding call maps back to nil.
+    var vectors: [[Float]]?
+    var passages: RAGManager.PreparedPassages?
     var errorMessage: String?
 }
 
@@ -283,12 +288,41 @@ final class EmbeddingWorkerClient: @unchecked Sendable {
             return await fake(texts)
         }
 
+        var request: [String: Any] = ["texts": texts, "spec": spec.json]
+        guard let reply = await send(&request) else { return nil }
+        if let message = reply.errorMessage {
+            recordDiagnostics(message)
+            return nil
+        }
+        // An empty vector marks a text whose embedding failed: the wire
+        // format carries nils as empty arrays.
+        return reply.vectors?.map { $0.isEmpty ? nil : $0 }
+    }
+
+    /// Converts a PDF into index passages in the helper process, so PDFKit's
+    /// text extraction, OCR and font work never touch the app. `key` is the
+    /// file's path relative to the project root. Returns nil when the helper
+    /// is not usable, so the caller can convert in-process instead.
+    func preparePDF(url: URL, key: String, spec: EmbeddingWorkerSpec?) async -> RAGManager.PreparedPassages? {
+        if protocolOverride != nil { return nil }
+        var request: [String: Any] = [
+            "pdf": url.path,
+            "key": key,
+            "spec": (spec ?? EmbeddingWorkerSpec(kind: .apple)).json,
+        ]
+        guard let reply = await send(&request), reply.errorMessage == nil,
+              let passages = reply.passages else { return nil }
+        return passages
+    }
+
+    /// Writes one request, waits for its reply, and returns it. `sequence` is
+    /// added here; "seq" is what correlates the reply with the waiter.
+    private func send(_ request: inout [String: Any]) async -> EmbeddingWorkerReply? {
         guard startIfNeeded() else { return nil }
         guard isRunning else { return nil }
 
         let sequence: Int = nextSequence()
-
-        var request: [String: Any] = ["seq": sequence, "texts": texts, "spec": spec.json]
+        request["seq"] = sequence
         guard let data = try? JSONSerialization.data(withJSONObject: request),
               var line = String(data: data, encoding: .utf8) else { return nil }
         line += "\n"
@@ -302,7 +336,17 @@ final class EmbeddingWorkerClient: @unchecked Sendable {
             // write to a fresh child (the write-side twin of the bug that
             // made the worker read fd 0 directly). A plain syscall write
             // is synchronous and cannot be reordered or dropped.
+            //
+            // No SIGPIPE: if the helper died between requests, the pipe has
+            // no reader, and the default SIGPIPE disposition would kill the
+            // whole app on this write. Suppress it around the write and read
+            // the real errno instead. `sigaction` sets the disposition for
+            // the process; the window is one short write, and leaving it
+            // ignored for that long only makes another thread's broken-pipe
+            // write fail with EPIPE instead of dying.
             let payload = Data(line.utf8)
+            let previous = Self.ignoreSIGPIPE()
+            defer { Self.restoreSIGPIPE(previous) }
             try payload.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
                 var written = 0
                 while written < payload.count {
@@ -315,22 +359,34 @@ final class EmbeddingWorkerClient: @unchecked Sendable {
             }
         } catch {
             recordDiagnostics("Could not write to the embedding helper: \(error.localizedDescription)")
+            helperExited()
             return nil
         }
 
-        let reply: EmbeddingWorkerReply
         do {
-            reply = try await awaitReply(sequence: sequence)
+            return try await awaitReply(sequence: sequence)
         } catch {
             // The helper exited before replying.
             return nil
         }
+    }
 
-        if let message = reply.errorMessage {
-            recordDiagnostics(message)
-            return nil
-        }
-        return reply.vectors
+    /// Ignores SIGPIPE on this thread for the duration of one write and
+    /// returns the previous disposition. A child that died leaves the pipe
+    /// with no reader, and without this the write raises SIGPIPE and the
+    /// default action terminates the app.
+    private static func ignoreSIGPIPE() -> sigaction {
+        var ignore = sigaction()
+        ignore.__sigaction_u.__sa_handler = SIG_IGN
+        sigemptyset(&ignore.sa_mask)
+        var previous = sigaction()
+        sigaction(SIGPIPE, &ignore, &previous)
+        return previous
+    }
+
+    private static func restoreSIGPIPE(_ previous: sigaction) {
+        var restored = previous
+        sigaction(SIGPIPE, &restored, nil)
     }
 
     /// Kills the helper, if any. Safe any time; the next request starts a
@@ -462,19 +518,18 @@ final class EmbeddingWorkerClient: @unchecked Sendable {
 
         let reply: EmbeddingWorkerReply
         if let error = json["error"] as? String {
-            reply = EmbeddingWorkerReply(vectors: [], errorMessage: error)
+            reply = EmbeddingWorkerReply(errorMessage: error)
         } else if let vectors = json["vectors"] as? [[Any]] {
             // An empty vector marks a text whose embedding failed: the wire
-            // format carries nils as empty arrays.
-            reply = EmbeddingWorkerReply(
-                vectors: vectors.map { vector in
-                    let values = vector.compactMap { ($0 as? NSNumber)?.floatValue }
-                    return values.isEmpty ? nil : values
-                },
-                errorMessage: nil
-            )
+            // format carries nils as empty arrays, which `embed` maps back.
+            reply = EmbeddingWorkerReply(vectors: vectors.map { vector in
+                vector.compactMap { ($0 as? NSNumber)?.floatValue }
+            })
+        } else if let passages = json["passages"] as? [String: Any],
+                  let prepared = RAGManager.PreparedPassages(json: passages) {
+            reply = EmbeddingWorkerReply(passages: prepared)
         } else {
-            reply = EmbeddingWorkerReply(vectors: [], errorMessage: "the reply could not be parsed")
+            reply = EmbeddingWorkerReply(errorMessage: "the reply could not be parsed")
         }
 
         var waiter: CheckedContinuation<EmbeddingWorkerReply, Error>?

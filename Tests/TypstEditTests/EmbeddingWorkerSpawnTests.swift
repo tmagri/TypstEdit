@@ -19,10 +19,32 @@ import Foundation
 @MainActor
 final class EmbeddingWorkerSpawnTests: XCTestCase {
     private static func builtBinary() -> URL? {
+        // The binary this test run built, whatever scratch path it used
+        // (`.build`, `.build-xcode`, …) — never a stale binary from another
+        // build tree, which would not speak this version's protocol.
+        //
+        // `Bundle.main` is Xcode's `usr/bin/xctest`, not the test bundle, so
+        // find the `.xctest` path in the process arguments instead; SwiftPM
+        // and Xcode both pass it there. Its sibling is the `TypstEdit`
+        // product this run built.
+        var starts: [URL] = []
+        if let path = CommandLine.arguments.first(where: { $0.hasSuffix(".xctest") }) {
+            starts.append(URL(fileURLWithPath: path))
+        }
+        // Fallback for a plain `swift test`: the products directory under
+        // the build tree next to this source file.
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let candidate = root.appendingPathComponent(".build/debug/TypstEdit")
-        return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
+        for layout in [".build-xcode/out/Products/Debug", ".build/debug", ".build/out/Products/Debug"] {
+            starts.append(root.appendingPathComponent(layout))
+        }
+        for start in starts {
+            let candidate = start.appendingPathComponent("TypstEdit")
+            if FileManager.default.isExecutableFile(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return nil
     }
 
     func testClientRoundTripsThroughTheRealProcess() async throws {
@@ -83,6 +105,59 @@ final class EmbeddingWorkerSpawnTests: XCTestCase {
             let result = try await timeout(60) { await client.embed(texts: ["round \(i)"], spec: spec) }
             XCTAssertEqual(result?.count, 1, "round \(i)")
         }
+        client.stop()
+    }
+
+    /// A PDF conversion goes through the same helper process: this is the
+    /// path that keeps PDFKit's text extraction and layout analysis out of
+    /// the app. The reply must carry passages whose embedding inputs name the
+    /// file and carry its text, so the index can store them directly.
+    func testClientConvertsAPDFThroughTheRealProcess() async throws {
+        let binary = try XCTUnwrap(Self.builtBinary(), "build the package first")
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("embed-pdf-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let pdfURL = folder.appendingPathComponent("report.pdf")
+        try PDFTestFixtures.draw(to: pdfURL)
+
+        let client = EmbeddingWorkerClient()
+        client.spawnOverride = binary
+        let passages = try await timeout(120) {
+            await client.preparePDF(url: pdfURL, key: "report.pdf", spec: EmbeddingWorkerSpec(kind: .apple))
+        }
+        let prepared = try XCTUnwrap(passages, "the helper returned no passages")
+        XCTAssertFalse(prepared.texts.isEmpty)
+        XCTAssertEqual(prepared.texts.count, prepared.inputs.count)
+        XCTAssertEqual(prepared.hashes, prepared.inputs.map(RAGManager.inputHash))
+        XCTAssertTrue(prepared.inputs[0].hasPrefix("File: report.pdf"))
+        XCTAssertTrue(prepared.texts.joined().contains("Revenue grew in every region this quarter."))
+        // No figure extraction and no assets: the index only stores text.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("report-assets").path))
+
+        client.stop()
+    }
+
+    /// A helper that died between requests must fail the next request, not
+    /// take the app down with SIGPIPE. The write to the dead pipe is the
+    /// exact syscall that used to kill the whole process.
+    func testAWriteToADeadHelperDoesNotKillTheCaller() async throws {
+        let binary = try XCTUnwrap(Self.builtBinary())
+        let client = EmbeddingWorkerClient()
+        client.spawnOverride = binary
+        let spec = EmbeddingWorkerSpec(kind: .apple, dimensions: 512)
+
+        // Start the helper, then kill it out from under the client.
+        let first = try await timeout(60) { await client.embed(texts: ["hello"], spec: spec) }
+        XCTAssertNotNil(first?[0])
+        client.stop()
+        try await Task.sleep(nanoseconds: 900_000_000) // let stop()'s SIGKILL land
+
+        // The client now takes the spawn path again; whether it restarts the
+        // helper or meets a dead pipe, it must return (or fail) rather than
+        // die. Reaching the assertion is the test.
+        let second = try await timeout(60) { await client.embed(texts: ["after death"], spec: spec) }
+        XCTAssertEqual(second?.count, 1)
         client.stop()
     }
 

@@ -1,7 +1,7 @@
 import Foundation
 
 /// One passage of a file, as the semantic index stores it.
-struct TextChunk: Equatable {
+struct TextChunk: Equatable, Sendable {
     let text: String
     /// First and last line of the passage, 1-based and inclusive, so a hit
     /// maps straight onto `read_file` offset/limit. 0 when the source has no

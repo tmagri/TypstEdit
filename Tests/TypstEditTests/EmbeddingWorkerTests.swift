@@ -80,4 +80,32 @@ final class EmbeddingWorkerTests: XCTestCase {
         let result = await client.embed(texts: [], spec: spec)
         XCTAssertEqual(result?.count, 0)
     }
+
+    // MARK: - Passages (the PDF reply)
+
+    /// The passage payload a PDF conversion returns must survive the wire
+    /// intact: same texts, lines, headings, inputs and hashes, in order.
+    func testPreparedPassagesRoundTripsThroughJSON() throws {
+        let chunks = [
+            TextChunk(text: "First passage.", startLine: 1, endLine: 3, headings: ["Intro"]),
+            TextChunk(text: "Second passage.", startLine: 5, endLine: 9, headings: ["Intro", "Method"]),
+        ]
+        let prepared = RAGManager.PreparedPassages(chunks, path: "chapters/a.md")
+        XCTAssertEqual(prepared.count, 2)
+        XCTAssertEqual(prepared.inputs[1], "File: chapters/a.md\nSection: Intro > Method\n\nSecond passage.")
+        XCTAssertEqual(prepared.hashes, prepared.inputs.map(RAGManager.inputHash))
+
+        let restored = try XCTUnwrap(RAGManager.PreparedPassages(json: prepared.json))
+        XCTAssertEqual(restored, prepared)
+    }
+
+    /// A truncated reply (one array shorter than the rest) is rejected rather
+    /// than padded, so no passage can be stored with the wrong line numbers.
+    func testPreparedPassagesRejectsMismatchedArrays() {
+        var json = RAGManager.PreparedPassages(
+            [TextChunk(text: "a", startLine: 1, endLine: 1, headings: [])], path: "a"
+        ).json
+        json["hashes"] = [] as [String]
+        XCTAssertNil(RAGManager.PreparedPassages(json: json))
+    }
 }

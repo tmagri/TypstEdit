@@ -604,18 +604,156 @@ class RAGManager: ObservableObject {
         let hash: String
     }
 
+    // MARK: - Preparing passages
+
+    /// One file's passages, ready to embed: the stored text and line numbers,
+    /// plus the embedding input and its hash. Produced off the main thread
+    /// (for PDFs, in the helper process) so the pass only has to insert.
+    struct PreparedPassages: Sendable, Equatable {
+        var texts: [String]
+        var startLines: [Int]
+        var endLines: [Int]
+        var headingPaths: [String]
+        var inputs: [String]
+        var hashes: [String]
+
+        init(_ chunks: [TextChunk], path: String) {
+            texts = chunks.map(\.text)
+            startLines = chunks.map(\.startLine)
+            endLines = chunks.map(\.endLine)
+            headingPaths = chunks.map(\.headingPath)
+            inputs = chunks.map { $0.embeddingInput(path: path) }
+            hashes = inputs.map(RAGManager.inputHash)
+        }
+
+        var count: Int { texts.count }
+
+        /// Rebuilds the struct from the helper's reply. Arrays that do not
+        /// line up are rejected rather than padded, so a truncated reply can
+        /// not produce passages with mismatched line numbers.
+        init?(json: [String: Any]) {
+            guard let texts = json["texts"] as? [String],
+                  let startLines = json["start_lines"] as? [Int],
+                  let endLines = json["end_lines"] as? [Int],
+                  let headingPaths = json["headings"] as? [String],
+                  let inputs = json["inputs"] as? [String],
+                  let hashes = json["hashes"] as? [String],
+                  texts.count == startLines.count, texts.count == endLines.count,
+                  texts.count == headingPaths.count, texts.count == inputs.count,
+                  texts.count == hashes.count else { return nil }
+            self.texts = texts
+            self.startLines = startLines
+            self.endLines = endLines
+            self.headingPaths = headingPaths
+            self.inputs = inputs
+            self.hashes = hashes
+        }
+
+        /// The reply payload. One object rather than parallel arrays at the
+        /// top level, so a reply's kind (`vectors` or `passages`) is explicit.
+        var json: [String: Any] {
+            [
+                "texts": texts,
+                "start_lines": startLines,
+                "end_lines": endLines,
+                "headings": headingPaths,
+                "inputs": inputs,
+                "hashes": hashes,
+            ]
+        }
+    }
+
+    /// Splits a PDF into passages for the semantic index, with no figure
+    /// extraction, no asset writing and no AI: the index only needs the text.
+    /// `key` is the file's path relative to the project root, embedded into
+    /// each passage so a hit reads the way a search hit does.
+    ///
+    /// This is the CPU-heavy part of the PDF branch (PDFKit text extraction,
+    /// OCR when a page has no text layer, layout analysis). It is what runs in
+    /// the helper process, so it must not touch main-actor state or settings.
+    nonisolated static func preparePDF(_ url: URL, key: String) async throws -> PreparedPassages {
+        var importer = PDFImporter(
+            sourceURL: url,
+            outputDirectory: url.deletingLastPathComponent(),
+            baseName: url.deletingPathExtension().lastPathComponent
+        )
+        importer.options.extractFigures = false
+        importer.options.writeAssets = false
+        importer.options.removeRunningHeaders = false
+        importer.options.useAI = false
+        importer.aiTarget = nil
+        let converted = try await importer.run()
+        return PreparedPassages(DocumentChunker.chunks(in: converted.markdown, fileExtension: "md"), path: key)
+    }
+
+    /// Splits already-read bytes into passages. Pure CPU work, run detached.
+    nonisolated static func prepareText(_ data: Data, ext: String, fileName: String, key: String) -> PreparedPassages {
+        let chunks: [TextChunk]
+        if ext == "json" {
+            let json = try? JSONSerialization.jsonObject(with: data)
+            chunks = json.map {
+                DocumentChunker.unlinedChunks(extractSemanticChunksStub(from: $0, fileName: fileName))
+            } ?? []
+        } else {
+            chunks = DocumentChunker.chunks(in: TextFileEncoding.decode(data).text, fileExtension: ext)
+        }
+        return PreparedPassages(chunks, path: key)
+    }
+
+    /// Splits a file into passages for a pass, outside the app whenever the
+    /// work can leave it: PDF conversion goes to the helper process (which is
+    /// why indexing a PDF no longer stalls the editor), and text chunking runs
+    /// detached. In-process fallbacks return the same `PreparedPassages`, so
+    /// the pass never branches on how the work was done. Returns nil when a
+    /// PDF could not be read; the file is retried on the next pass.
+    private func preparePassages(
+        fileURL: URL, data: Data, ext: String, key: String, spec: EmbeddingWorkerSpec?
+    ) async -> PreparedPassages? {
+        if ext == "pdf" {
+            if embeddingProviderOverride == nil,
+               let prepared = await embeddingWorker.preparePDF(url: fileURL, key: key, spec: spec) {
+                return prepared
+            }
+            // The helper is unavailable (or a test injected its own provider).
+            // Still keep the conversion off the main actor.
+            let url = fileURL
+            return await Task.detached(priority: .utility) {
+                try? await Self.preparePDF(url, key: key)
+            }.value
+        }
+        let name = fileURL.lastPathComponent
+        return await Task.detached(priority: .utility) {
+            Self.prepareText(data, ext: ext, fileName: name, key: key)
+        }.value
+    }
+
     /// Embeds `texts` for a pass: in the helper process when possible, else
     /// in-process. The worker keeps the embedding model's memory and CPU
     /// out of the app; the in-process path remains as the fallback (helper
     /// could not start, or this is a test with an injected provider).
-    private func embedPassages(_ texts: [String], provider: EmbeddingProvider) async -> [[Float]?] {
+    private func embedPassages(_ texts: [String], provider: EmbeddingProvider, spec: EmbeddingWorkerSpec?) async -> [[Float]?] {
         // An injected test provider is in-process by design.
         if embeddingProviderOverride == nil,
-           let spec = EmbeddingWorkerSpec(provider: provider),
+           let spec,
            let vectors = await embeddingWorker.embed(texts: texts, spec: spec) {
             return vectors
         }
         return await EmbeddingBatcher.embed(texts, with: provider)
+    }
+
+    /// The model's noise floor, measured in the helper process when possible.
+    /// Same eight unrelated sentences either way; only where they are embedded
+    /// differs.
+    private func measureNoiseFloor(provider: EmbeddingProvider, spec: EmbeddingWorkerSpec?) async -> Float? {
+        let sentences = EmbeddingCalibration.sentences
+        if embeddingProviderOverride == nil,
+           let spec,
+           let vectors = await embeddingWorker.embed(texts: sentences, spec: spec) {
+            let usable = vectors.compactMap { $0 }
+            guard usable.count == sentences.count else { return nil }
+            return EmbeddingCalibration.noiseFloor(from: usable)
+        }
+        return await EmbeddingCalibration.measure(with: provider)
     }
 
     /// Embeds a single query through the helper process, falling back to
@@ -659,13 +797,17 @@ class RAGManager: ObservableObject {
     /// The pass runs on the main actor (its SQLite connection is not
     /// thread-safe), but every expensive step hops off it and comes back
     /// with plain values: the file walk, each file's read + hash + chunking
-    /// run detached; embeddings run in a **separate process** (see
-    /// `embedPassages`). Two guarantees the caller cares about:
+    /// run detached; a PDF's text extraction, layout analysis and OCR run in
+    /// the **helper process** (see `preparePassages`); embeddings run in that
+    /// same process (see `embedPassages`). Two guarantees the caller cares
+    /// about:
     ///
-    /// - **Embedding cannot halt or slow the app.** A whole-project pass
-    ///   hands its batches to `typstedit embed-worker`, so the model's
-    ///   memory and CPU live outside the app; when the helper cannot start,
-    ///   the pass falls back to in-process embedding rather than failing.
+    /// - **Indexing cannot halt or slow the app.** A whole-project pass
+    ///   hands PDF conversion and embedding batches to `typstedit
+    ///   embed-worker`, so the model's memory and CPU, and PDFKit's heavy
+    ///   font work, live outside the app; when the helper cannot start, the
+    ///   pass falls back to in-process work done off the main actor rather
+    ///   than failing.
     /// - **File reads are lossy and never lock.** The pass reads through
     ///   `LossyFileReader`, so a save in progress can at worst cost this
     ///   pass one file (retried on the next); nothing ever waits on the
@@ -728,7 +870,7 @@ class RAGManager: ObservableObject {
         let provider = activeProvider
         let dimensions: Int
         do {
-            dimensions = try await provider.getEmbedding(for: "TypstEdit embedding probe").count
+            dimensions = try await embedQuery("TypstEdit embedding probe").count
         } catch {
             print("[RAG] Embedding model unavailable, index not updated: \(error.localizedDescription)")
             return
@@ -738,7 +880,15 @@ class RAGManager: ObservableObject {
         setupDatabase(fingerprint: currentFingerprint(dimensions: dimensions))
         guard let db = db else { return }
 
-        if indexNoiseFloor == nil, let floor = await EmbeddingCalibration.measure(with: provider) {
+        // One spec for the whole pass: it carries the embedding model to the
+        // helper process for both PDF conversion and the embedding requests.
+        let workerSpec = embeddingProviderOverride == nil ? EmbeddingWorkerSpec(provider: provider) : nil
+
+        // Calibration embeds eight unrelated sentences — a model load and a
+        // batch through a possibly heavy runtime. Run it in the helper like
+        // any other embedding, so it never runs in the app.
+        if indexNoiseFloor == nil,
+           let floor = await measureNoiseFloor(provider: provider, spec: workerSpec) {
             indexNoiseFloor = floor
             EmbeddingIndexFingerprint.writeMetaValue(String(floor), forKey: EmbeddingCalibration.metaKey, in: db)
         }
@@ -837,7 +987,6 @@ class RAGManager: ObservableObject {
                 return PreparedFile(data: fileData, hash: newHash)
             }.value
             guard let prepared else { continue }
-            let fileData = prepared.data
             let newHash = prepared.hash
 
             if !storedHash.isEmpty && storedHash == newHash {
@@ -858,53 +1007,26 @@ class RAGManager: ObservableObject {
 
             // Content actually changed (or new file) — fall through to re-index.
 
-            let passages: [TextChunk]
             if ext == "pdf" {
                 self.indexStatus = "Reading PDF \(fileURL.lastPathComponent)..."
-                var importer = PDFImporter(
-                    sourceURL: fileURL,
-                    outputDirectory: fileURL.deletingLastPathComponent(),
-                    baseName: fileURL.deletingPathExtension().lastPathComponent
-                )
-                importer.options.extractFigures = false
-                importer.options.writeAssets = false
-                importer.options.removeRunningHeaders = false
-                importer.options.useAI = false
-                importer.aiTarget = nil
-                do {
-                    let converted = try await importer.run()
-                    passages = DocumentChunker.chunks(in: converted.markdown, fileExtension: "md")
-                } catch {
-                    print("[RAG Error] \(fileURL.lastPathComponent): PDF conversion failed; "
-                        + "the file will be retried next pass. \(error.localizedDescription)")
-                    continue
-                }
-            } else {
-                // Chunking is CPU work over the whole file; run it off the
-                // main actor too.
-                passages = await Task.detached(priority: .utility) { () -> [TextChunk] in
-                    if ext == "json" {
-                        let json = try? JSONSerialization.jsonObject(with: fileData)
-                        return json.map {
-                            DocumentChunker.unlinedChunks(
-                                RAGManager.extractSemanticChunksStub(from: $0, fileName: fileURL.lastPathComponent))
-                        } ?? []
-                    }
-                    return DocumentChunker.chunks(in: TextFileEncoding.decode(fileData).text, fileExtension: ext)
-                }.value
             }
-            let inputs = passages.map { $0.embeddingInput(path: fileKey) }
-            let inputHashes = inputs.map(Self.inputHash)
-
+            guard let preparedPassages = await preparePassages(
+                fileURL: fileURL, data: prepared.data, ext: ext, key: fileKey, spec: workerSpec
+            ) else {
+                print("[RAG Error] \(fileURL.lastPathComponent): PDF conversion failed; "
+                    + "the file will be retried next pass.")
+                continue
+            }
+            guard isIndexing, !cancellation.isCancelled else { break }
             // Most saves change a paragraph or two. Passages whose embedding
             // input is unchanged keep their stored vector, so only the edited
             // ones cost an embedding request.
             let reusable = fileId != -1 ? storedVectors(forFile: fileId, in: db, dimensions: dimensions) : [:]
-            var vectors: [Data?] = inputHashes.map { reusable[$0] }
+            var vectors: [Data?] = preparedPassages.hashes.map { reusable[$0] }
             let missing = vectors.indices.filter { vectors[$0] == nil }
             if !missing.isEmpty {
                 self.indexStatus = "Embedding \(fileURL.lastPathComponent) (\(missing.count) passage\(missing.count == 1 ? "" : "s"))..."
-                let fresh = await embedPassages(missing.map { inputs[$0] }, provider: provider)
+                let fresh = await embedPassages(missing.map { preparedPassages.inputs[$0] }, provider: provider, spec: workerSpec)
                 for (offset, index) in missing.enumerated() {
                     guard let vector = fresh[offset], vector.count == dimensions else { continue }
                     vectors[index] = vector.withUnsafeBufferPointer { Data(buffer: $0) }
@@ -943,15 +1065,15 @@ class RAGManager: ObservableObject {
             let insertChunkSQL = "INSERT INTO chunks (file_id, text, embedding, start_line, end_line, heading, input_hash) VALUES (?, ?, ?, ?, ?, ?, ?);"
             var insertChunkStmt: OpaquePointer?
             sqlite3_prepare_v2(db, insertChunkSQL, -1, &insertChunkStmt, nil)
-            for (index, passage) in passages.enumerated() {
+            for (index, text) in preparedPassages.texts.enumerated() {
                 guard let vectorData = vectors[index] else { continue }
                 sqlite3_bind_int64(insertChunkStmt, 1, fileId)
-                insertChunkStmt?.bind(passage.text, at: 2)
+                insertChunkStmt?.bind(text, at: 2)
                 insertChunkStmt?.bind(blob: vectorData, at: 3)
-                sqlite3_bind_int64(insertChunkStmt, 4, Int64(passage.startLine))
-                sqlite3_bind_int64(insertChunkStmt, 5, Int64(passage.endLine))
-                insertChunkStmt?.bind(passage.headingPath, at: 6)
-                insertChunkStmt?.bind(inputHashes[index], at: 7)
+                sqlite3_bind_int64(insertChunkStmt, 4, Int64(preparedPassages.startLines[index]))
+                sqlite3_bind_int64(insertChunkStmt, 5, Int64(preparedPassages.endLines[index]))
+                insertChunkStmt?.bind(preparedPassages.headingPaths[index], at: 6)
+                insertChunkStmt?.bind(preparedPassages.hashes[index], at: 7)
                 sqlite3_step(insertChunkStmt)
                 sqlite3_reset(insertChunkStmt)
             }
