@@ -325,10 +325,32 @@ struct ContentView: View {
         }
     }
 
+    /// A window lands on the welcome screen at that screen's small natural
+    /// size, and SwiftUI keeps that frame when the first document replaces
+    /// the welcome layout. Stretch the window to the screen's visible frame
+    /// instead — the green zoom button's resize, not native full screen. A
+    /// window that already fills (or overflows) the screen keeps its frame.
+    private func stretchWindowToScreen() {
+        guard let window = hostingWindow else { return }
+        // A rejected duplicate main window is on its way out; leave it alone.
+        if AppDelegate.shared?.isRejectedDuplicate(window) == true { return }
+        guard !window.styleMask.contains(.fullScreen) else { return }
+        guard let screen = window.screen ?? NSScreen.main else { return }
+        let target = screen.visibleFrame
+        guard window.frame.width < target.width || window.frame.height < target.height else { return }
+        window.setFrame(target, display: true, animate: window.isVisible)
+    }
+
     @ViewBuilder
     private func applyFileModifiers(to content: some View) -> some View {
         content
             .onChange(of: selectedFile) { newValue in handleFileSelectionChange(newValue: newValue) }
+            .onChange(of: isWelcomeScreen) { isWelcome in
+                // Opening the first document from the welcome screen replaces
+                // that small layout with the editor, so stretch the window to
+                // the screen (see `stretchWindowToScreen`).
+                if !isWelcome { stretchWindowToScreen() }
+            }
             .onReceive(NotificationCenter.default.publisher(for: .openStandaloneFile)) { notification in
                 let isMain = (self.editorController === AppDelegate.shared?.editorController)
                 if let dict = notification.object as? [String: Any], let target = dict["target"] as? EditorController {
