@@ -359,6 +359,75 @@ final class DataLoadPathRewriterTests: XCTestCase {
         XCTAssertTrue(result.success, result.error ?? "")
     }
 
+    /// Regression coverage for user-defined wrapper functions that forward a
+    /// relative file path string into `image(file)` (or `toml(file)`):
+    /// `#let knot(n, title, file) = image(file, alt: title)`
+    /// `#knot(1, "Double Fisherman's Bend", "assets/knots/double-fishermans-bend.jpg")`
+    /// Previously `rewriteRelativeImports` only saw literals directly inside
+    /// `image("…")` / `toml("…")`, so the string stayed `"assets/knots/…"` in
+    /// the `temp/` shadow file and failed with
+    /// `file not found (searched at …/temp/assets/knots/double-fishermans-bend.jpg)`.
+    func testCompileFollowsRelativeImagePathPassedThroughUserFunction() async throws {
+        let (project, original) = try fixtureProject(storeTempInProject: true)
+        let fm = FileManager.default
+        let knotsDir = project.appendingPathComponent("assets/knots")
+        try fm.createDirectory(at: knotsDir, withIntermediateDirectories: true)
+        let png = Data(base64Encoded:
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")!
+        try png.write(to: knotsDir.appendingPathComponent("double-fishermans-bend.png"))
+
+        let source = """
+        #let knot(n, title, file) = block[
+          #image(file, width: 2cm, alt: title)
+          #text(weight: "bold")[#n. #title]
+        ]
+        #image("assets/knots/double-fishermans-bend.png", width: 3cm)
+        #knot(1, "Double Fisherman's Bend", "assets/knots/double-fishermans-bend.png")
+        """
+        try source.write(to: original, atomically: true, encoding: .utf8)
+
+        let result = await TypstCompiler().compileClean(
+            content: source, fileExtension: "typ", originalFileURL: original, projectRoot: project)
+
+        XCTAssertTrue(result.success, result.error ?? "")
+        XCTAssertFalse((result.error ?? "").contains("file not found"), result.error ?? "")
+    }
+
+    func testExistingRelativeFileLiteralsLeaveProseAndFolderNamesUntouched() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("RelFileLit-\(UUID().uuidString)")
+        let project = base.appendingPathComponent("project")
+        let tempDir = project.appendingPathComponent("temp")
+        let assetsDir = project.appendingPathComponent("assets/knots")
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: assetsDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: assetsDir.appendingPathComponent("bowline.jpg"))
+        try "greeting = \"hi\"\n".write(to: project.appendingPathComponent("lang.toml"), atomically: true, encoding: .utf8)
+
+        let content = """
+        #let dir = "assets/knots/"
+        #let bareDir = "assets"
+        #let subDir = "assets/knots"
+        #let cfg = "lang.toml"
+        #knot(1, "Bowline", "assets/knots/bowline.jpg", "https://www.animatedknots.com/bowline-knot")
+        #image("../assets/knots/bowline.jpg")
+        """
+        let rewritten = TypstCompiler.rewriteExistingRelativeFileLiterals(
+            in: content, sourceDirectory: project, tempDirectory: tempDir, relativePrefix: "../")
+
+        XCTAssertTrue(rewritten.contains("\"#\"" ) == false)
+        XCTAssertTrue(rewritten.contains("#let dir = \"../assets/knots/\""), rewritten)
+        XCTAssertTrue(rewritten.contains("#let bareDir = \"assets\""), "bare folder name without trailing slash must stay untouched: \(rewritten)")
+        XCTAssertTrue(rewritten.contains("#let subDir = \"assets/knots\""), "directory path without trailing slash must stay untouched: \(rewritten)")
+        XCTAssertTrue(rewritten.contains("#let cfg = \"../lang.toml\""), rewritten)
+        XCTAssertTrue(rewritten.contains("\"../assets/knots/bowline.jpg\""), rewritten)
+        XCTAssertTrue(rewritten.contains("\"https://www.animatedknots.com/bowline-knot\""), rewritten)
+        // Already-rebased `../assets/knots/bowline.jpg` must not be double-prefixed.
+        XCTAssertFalse(rewritten.contains("\"../../assets/knots/bowline.jpg\""), rewritten)
+    }
+
     /// Everything that takes a path as a *named* argument, plus the qualified
     /// `pdf.attach` and a `path` literal, compiled from a shadow copy: a
     /// bibliography with its own CSL file, a citation style file, a code

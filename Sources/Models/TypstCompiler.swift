@@ -3205,6 +3205,24 @@ class TypstCompiler: ObservableObject {
         // file, exactly like an import, so it is rebased the same way.
         processed = Self.rewriteDataLoads(in: processed, relativePrefix: prefixForImports)
 
+        // String literals that were not inside a direct `#import`, `image(…)`
+        // or data-loading call, yet actually name an existing file or folder
+        // relative to the source directory: e.g. `#knot(1, "Bowline", "assets/knots/bowline.jpg")`
+        // where a user helper passes `file` into `image(file)`, or a `#let dir = "assets/"`
+        // prefix joined inside a loop. Without this, Typst resolves the string
+        // next to the shadow copy in `temp/` ("file not found (searched at …/temp/assets/…)"),
+        // even though `typst compile` on the real file succeeds. Checking disk
+        // existence (just like `rewriteRootAbsolutePaths`) leaves ordinary prose
+        // strings untouched.
+        if !prefixForImports.isEmpty {
+            processed = Self.rewriteExistingRelativeFileLiterals(
+                in: processed,
+                sourceDirectory: sourceDirectory,
+                tempDirectory: tempDirectory,
+                relativePrefix: prefixForImports
+            )
+        }
+
         return processed
     }
 
@@ -3413,6 +3431,90 @@ class TypstCompiler: ObservableObject {
         if path.hasPrefix("/") || path.hasPrefix("~") { return true }
         let lower = path.lowercased()
         return lower.hasPrefix("http://") || lower.hasPrefix("https://")
+    }
+
+    /// Known asset/data/source file extensions that may be passed through user
+    /// functions or variables into `image(…)`, `toml(…)`, `#include`, etc.
+    private nonisolated static let knownProjectFileExtensions: Set<String> = [
+        "jpg", "jpeg", "png", "svg", "gif", "webp", "pdf", "eps",
+        "typ", "toml", "json", "yaml", "yml", "csv", "xml", "cbor",
+        "bib", "csl", "wasm", "tmtheme", "sublime-syntax", "txt", "md", "note",
+    ]
+
+    /// Rebases quoted string literals that were not inside a direct `#import`,
+    /// `image(…)` or data-loading call, when the literal names a real file (or
+    /// slash-terminated directory prefix) under `sourceDirectory` that does not
+    /// already resolve from `tempDirectory`.
+    ///
+    /// Covers user-defined wrapper functions like:
+    ///   `#let card(title, file) = image(file)`
+    ///   `#card("Bowline", "assets/knots/bowline.jpg")`
+    /// as well as variables (`#let cfg = "lang.toml"; #toml(cfg)`) and folder
+    /// prefixes (`#let dir = "assets/knots/"; #image(dir + name)`), without
+    /// altering prose strings or paths already rebased by earlier passes.
+    nonisolated static func rewriteExistingRelativeFileLiterals(
+        in content: String,
+        sourceDirectory: URL,
+        tempDirectory: URL,
+        relativePrefix: String
+    ) -> String {
+        guard !relativePrefix.isEmpty, content.contains("\"") else { return content }
+
+        let fm = FileManager.default
+        let sourceBase = sourceDirectory.standardizedFileURL
+        let tempBase = tempDirectory.standardizedFileURL
+        let nsContent = content as NSString
+        let matches = CompilerRegex.quotedString.matches(
+            in: content, options: [], range: NSRange(0..<nsContent.length))
+        guard !matches.isEmpty else { return content }
+
+        var edits: [SourceEdit] = []
+        for match in matches {
+            let innerRange = match.range(at: 1)
+            let literal = nsContent.substring(with: innerRange)
+            guard !literal.isEmpty,
+                  literal.count <= 512,
+                  !literal.contains("\n"),
+                  !literal.contains("\r"),
+                  !literal.hasPrefix("@"),
+                  !literal.hasPrefix("#"),
+                  !isProjectForeignPath(literal),
+                  literal != ".",
+                  literal != "..",
+                  literal != CalcPlugin.bridgeFileName else { continue }
+
+            // Skip strings already rebased by an earlier pass (e.g. `../assets/foo.jpg`
+            // already resolves from `tempDirectory`).
+            if literal.hasPrefix(relativePrefix) { continue }
+            let resolvedFromTemp = URL(fileURLWithPath: literal, relativeTo: tempBase).standardizedFileURL
+            if fm.fileExists(atPath: resolvedFromTemp.path) { continue }
+
+            let hasSlash = literal.contains("/")
+            let hasTrailingSlash = literal.hasSuffix("/")
+            let ext = (literal as NSString).pathExtension.lowercased()
+
+            // Require either a path separator (`assets/knots/bowline.jpg`, `assets/`)
+            // or a recognised project/asset extension (`lang.toml`, `hero.png`) so a
+            // plain English word that happens to match a sibling folder name
+            // (`"General"`, `"Notes"`, `"data"`) is never rewritten in prose.
+            guard hasSlash || Self.knownProjectFileExtensions.contains(ext) else { continue }
+
+            let resolvedFromSource = URL(fileURLWithPath: literal, relativeTo: sourceBase).standardizedFileURL
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: resolvedFromSource.path, isDirectory: &isDir) else { continue }
+
+            if isDir.boolValue {
+                // Only rebase a directory literal when explicitly written with a
+                // trailing `/` (path-prefix style: `"assets/knots/" + file`).
+                guard hasTrailingSlash else { continue }
+            }
+
+            let stripped = literal.hasPrefix("./") ? String(literal.dropFirst(2)) : literal
+            let rebased = relativePrefix + stripped
+            edits.append(SourceEdit(range: innerRange, text: rebased))
+        }
+
+        return applying(edits, to: content)
     }
 
     // MARK: - Testing Hooks (DEBUG)
