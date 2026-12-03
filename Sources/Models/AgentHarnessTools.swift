@@ -504,6 +504,7 @@ enum AgentHarnessTools {
             Rules:
             - `await` and `return` work at the top level. Run independent calls together with `await Promise.all([...])`; a call that needs another's result must wait for it.
             - A tool that fails rejects the promise, so wrap calls in `try`/`catch` when a failure is possible (a declined approval, a missing file). Every call is still shown to the user for approval exactly as it would be on its own.
+            - Every result is a text string — the same text a direct call would return, window headers included. Tools that answer in JSON (calculator, most MCP servers, `file__hex`) can be decoded with `tools.parse(text)`, which returns the decoded value or `null` when the text is not JSON; do not call `.map`/`.path` on the raw string or `JSON.parse` it unguarded.
             - Return the smallest thing that answers the question — a count, a filtered array, a few lines. Returning a whole file defeats the purpose.
             - No imports, network, filesystem, timers or fetch: only `tools`. JavaScript runs in a restricted interpreter with \(computeSeconds) seconds of compute; waiting on a tool does not count against that.
             - The reply lists the tool calls the script made, so you do not need to report them yourself.
@@ -552,7 +553,7 @@ enum AgentHarnessTools {
             return "  tools.\(namespace): \(count) tool\(count == 1 ? "" : "s")"
         }.joined(separator: "\n")
         return summaries
-            + "\n  (catalog shortened to fit the prompt budget — every tool of these namespaces is also declared to you with its full signature, and `tools.<namespace>.<name>(...)` calls it the same way)"
+            + "\n  (catalog shortened to fit the prompt budget. The declared tools are also listed with their full signature elsewhere in this request; for a tool that is not, call agent__tool_search outside a script to load its signature, then write the script.)"
     }
 
     /// `path, start_line?, end_line?` from a JSON Schema's `properties` and

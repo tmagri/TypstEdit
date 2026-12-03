@@ -123,6 +123,72 @@ final class AIChatModeTests: XCTestCase {
         XCTAssertTrue(block.contains("turn Plan mode off"))
     }
 
+    // MARK: - Opt-in freshness (Settings toggled while the chat panel is open)
+
+    /// The bug: "Allow the Web Fetch Tool" was ticked in Settings while the
+    /// chat panel was already on screen. `refreshToolSettings` only ran on
+    /// the panel's `onAppear` and on project/file changes, so the executor
+    /// kept `false` — the prompt then said "Web fetch is turned off" about a
+    /// tool the user had just enabled, and the model repeated that to them.
+    func testWebFetchOptInAppliesToTheNextRequestWithoutReappearing() async {
+        let settings = AISettingsManager.shared
+        let previous = settings.chatWebFetchEnabled
+        defer { settings.chatWebFetchEnabled = previous }
+
+        let chat = AIChatManager()
+        settings.chatWebFetchEnabled = false
+        chat.refreshToolSettings()
+        XCTAssertFalse(chat.localTools.webFetchToolEnabled)
+
+        // Ticked in the separate Settings window; nothing else happens to
+        // the chat. The next request must see it.
+        settings.chatWebFetchEnabled = true
+        let offered = await chat.availableTools()
+        XCTAssertTrue(
+            offered.contains { $0.qualifiedName == "project__web_fetch" },
+            "the tool must be offered on the next request after the opt-in is ticked"
+        )
+        XCTAssertTrue(chat.localTools.webFetchToolEnabled)
+
+        // …and the prompt must describe the same reality as the tool list.
+        let prompt = chat.buildSystemPromptHalves().joined
+        XCTAssertFalse(prompt.contains("Web fetch is turned off"), "prompt must not claim the tool is off")
+        XCTAssertTrue(prompt.contains("project__web_fetch fetches one public web page"))
+
+        // Unticked again: the next request withdraws it, prompt included.
+        settings.chatWebFetchEnabled = false
+        let withdrawn = await chat.availableTools()
+        XCTAssertFalse(withdrawn.contains { $0.qualifiedName == "project__web_fetch" })
+        XCTAssertTrue(chat.buildSystemPromptHalves().joined.contains("Web fetch is turned off"))
+    }
+
+    /// A tool the user switched on by name is never pruned by the usage
+    /// ledger. Otherwise the prompt (which describes every opt-in in prose
+    /// whenever its flag is set) announced a tool the list no longer carried.
+    func testOptedInToolsAreExemptFromPruning() {
+        let localTools = LocalToolExecutor()
+        localTools.scope = .project(root: URL(fileURLWithPath: "/tmp/pruning-test"))
+        localTools.pythonToolEnabled = true
+        localTools.webFetchToolEnabled = true
+        localTools.screenToolEnabled = true
+        let exempt = AIChatManager.pruningExemptQualifiedNames(
+            localTools: localTools, settings: AISettingsManager.shared
+        )
+        for name in ["project__web_fetch", "python__run", "screen__look", "file__read", "file__search"] {
+            XCTAssertTrue(exempt.contains(name), "\(name) is an opt-in and must never be pruned")
+        }
+        // A project tool with no opt-in behind it stays eligible — the
+        // ledger still does its job for the long tail of built-ins.
+        XCTAssertFalse(exempt.contains("project__export_markdown"))
+
+        // Web fetch is listed even when it is off: the exempt set is a
+        // name list, and a name that is not offered cannot be pruned anyway.
+        localTools.webFetchToolEnabled = false
+        XCTAssertTrue(AIChatManager.pruningExemptQualifiedNames(
+            localTools: localTools, settings: AISettingsManager.shared
+        ).contains("project__web_fetch"))
+    }
+
     // MARK: - Persistence
 
     func testSessionRecordRoundTripsPlanMode() {

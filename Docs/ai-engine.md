@@ -83,6 +83,27 @@ per-conversation files.
 10. **Scheduled / unattended runs do not wait for a human.** `canShowApprovalCard`
     is false there and an approval refuses instead of hanging. Withhold
     `delegate_background` from a background run, a subagent and code mode.
+11. **The tool list and the prompt that describes it are built from the same
+    fresh read of the opt-ins.** `availableToolLoadout()` and
+    `runTurnSequence` both call `refreshToolSettings()` first. Settings is a
+    separate window, so an opt-in ticked while the chat panel is on screen
+    reaches neither `updateContext` nor the panel's `onAppear`; the executor
+    then kept a stale `false` and the prompt said "Web fetch is turned off"
+    about a tool the user had just enabled. Do not cache the opt-ins anywhere
+    that outlives one request, and do not read `AISettingsManager.shared`
+    inside `toolGuidance` — it takes the executor's flags so a test's injected
+    settings and the offered list stay the same truth.
+12. **The usage ledger never prunes an opt-in tool.** `pruningExemptQualifiedNames`
+    lists every tool whose only reason to exist is a Settings toggle; the
+    prompt describes each in prose whenever its flag is set, so a pruned one
+    would be announced and uncallable. Only built-ins with no opt-in behind
+    them are eligible.
+13. **Code mode may call what a direct turn may call, deferred pool included.**
+    A script cannot call `agent__tool_search`, so with Lazy MCP on the
+    deferred tools must be in the `code__execute` catalog and in the callable
+    set (`runCodeMode`), or they are unreachable from a script while the
+    prompt says a script can call them. Every nested result is a text string;
+    `tools.parse(text)` decodes the JSON ones.
 
 ## Settings
 

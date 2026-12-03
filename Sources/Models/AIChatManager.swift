@@ -2419,6 +2419,15 @@ final class AIChatManager: ObservableObject {
     /// period, so the panel keeps showing work in progress.
     private func runTurnSequence(firstText: String, images: [ChatImage] = []) async {
         isGenerating = true
+        // Settings is a separate window from the chat panel, so an opt-in
+        // toggled while the panel is already on screen never reaches
+        // `updateContext` — the only other caller of this. The stale flag
+        // then told the model "Web fetch is turned off" in the same prompt
+        // that offered the tool, and withheld it from the list. Re-read the
+        // opt-ins before the first prompt and tool list of the run are
+        // built, so a toggle applies to the next message, not the next time
+        // the panel happens to reappear.
+        refreshToolSettings()
         // The conversation this run belongs to. `session` can be replaced
         // under a running turn (`newChat` opens a fresh one, a tab switch
         // loads another), and the `defer` below reads it *after* that: the
@@ -3564,6 +3573,16 @@ final class AIChatManager: ObservableObject {
     /// declared list — a writer withheld from Plan mode must not come back
     /// through a search.
     func availableToolLoadout() async -> (declared: [MCPTool], deferred: [MCPTool]) {
+        // The opt-ins are re-read here, at the one place both halves of the
+        // offer — the tool list and the prompt that describes it — are built
+        // from. Settings is a separate window from the chat panel, so a
+        // checkbox toggled while the panel is on screen reached neither
+        // `updateContext` nor the panel's `onAppear`, and the executor kept
+        // yesterday's `false`: the prompt then said "Web fetch is turned
+        // off" about a tool the user had just enabled. Cheap (a few
+        // UserDefaults reads), and it makes every caller fresh — including
+        // the mid-run `reloadTools` path after a context overflow.
+        refreshToolSettings()
         // Project/git/calculator descriptors: LocalToolExecutor self-filters
         // by its settings toggles (python/web/screen/RAG), and GitTools
         // answers an empty list while the Git opt-in is off.
@@ -3670,13 +3689,34 @@ final class AIChatManager: ObservableObject {
         let qualifiedNames = tools.map(\.qualifiedName)
         await ToolUsageLedger.shared.recordToolsOffered(qualifiedNames: qualifiedNames, folderPath: folder)
         if settings.toolPruningEnabled {
+            // A tool the user switched on by name is never pruned. The ledger
+            // exists to drop weight nobody asked for; silently removing an
+            // opt-in (after ten prompts without a call) left the prompt
+            // saying "project__web_fetch fetches one public web page…" while
+            // the list no longer carried it, so the model announced a tool
+            // that could not be called. Only tools with no opt-in behind
+            // them are eligible.
+            let protected = Self.pruningExemptQualifiedNames(
+                localTools: localTools, settings: settings
+            )
             let pruned = await ToolUsageLedger.shared.prunedQualifiedNames(for: folder)
             tools.removeAll { tool in
-                guard !tool.qualifiedName.hasPrefix("agent__") && tool.serverName != "agent" else { return false }
+                guard !protected.contains(tool.qualifiedName),
+                      !tool.qualifiedName.hasPrefix("agent__"),
+                      tool.serverName != "agent" else { return false }
                 return pruned.contains(tool.qualifiedName)
             }
-            deferred.removeAll { pruned.contains($0.qualifiedName) }
+            deferred.removeAll { tool in
+                // A withheld MCP tool is still reachable through a search or
+                // a script, so it is fair game; the declared opt-ins above
+                // are what must stay put.
+                !protected.contains(tool.qualifiedName) && pruned.contains(tool.qualifiedName)
+            }
         }
+        // Plan mode strips every mutating tool from both halves, so nothing
+        // writes even through the deferred pool.
+        var declared = planMode ? Self.descriptorsForPlanMode(tools) : tools
+        let deferredPool = planMode ? Self.descriptorsForPlanMode(deferred) : deferred
         // Code mode is offered last, once every other tool is known, because
         // its description lists them: the model has to see the exact call
         // signatures or it guesses at them and wastes the round. It is
@@ -3685,15 +3725,18 @@ final class AIChatManager: ObservableObject {
         // promise is that nothing writes — and from a subagent, which is
         // already inside a call.
         if settings.codeModeEnabled, !planMode, delegateDepth == 0 {
-            tools.append(AgentHarnessTools.executeTool(
-                catalog: tools.filter { AgentHarnessTools.codeModeCanCall($0.qualifiedName) },
+            // The deferred pool is in the catalog too. A script cannot call
+            // `agent__tool_search` (it would have to stop and report back), so
+            // without these lines a Lazy-MCP server's tools would be neither
+            // declared nor described — and a script that reached for one got
+            // "not available in code mode". Listing them is the whole saving
+            // of code mode with lazy tools: one round, no search first.
+            let catalog = (declared + deferredPool).filter { AgentHarnessTools.codeModeCanCall($0.qualifiedName) }
+            declared.append(AgentHarnessTools.executeTool(
+                catalog: catalog,
                 computeSeconds: settings.codeModeComputeSeconds
             ))
         }
-        // Plan mode strips every mutating tool from both halves, so nothing
-        // writes even through the deferred pool.
-        let declared = planMode ? Self.descriptorsForPlanMode(tools) : tools
-        let deferredPool = planMode ? Self.descriptorsForPlanMode(deferred) : deferred
         return (declared, deferredPool)
     }
 
@@ -3702,6 +3745,45 @@ final class AIChatManager: ObservableObject {
     private func mcpTools() async -> [MCPTool] {
         guard let mcp, !enabledMCPServers.isEmpty else { return [] }
         return await mcp.availableTools(for: enabledMCPServers)
+    }
+
+    /// Qualified names of the tools that are only offered because the user
+    /// switched them on in Settings, and that the usage ledger must
+    /// therefore never prune. The prompt describes each of these in prose
+    /// whenever its opt-in is set (`toolGuidance`), so a pruned one would be
+    /// announced and uncallable at the same time.
+    static func pruningExemptQualifiedNames(
+        localTools: LocalToolExecutor,
+        settings: AISettingsManager
+    ) -> Set<String> {
+        func qualified(_ namespace: String, _ name: String) -> String { namespace + "__" + name }
+
+        // Web fetch is listed unconditionally: it is the one opt-in whose
+        // absence the prompt states outright ("Web fetch is turned off"), so
+        // a ledger-pruned one would contradict the very next line.
+        var names: Set<String> = [qualified(LocalToolExecutor.namespace, "web_fetch")]
+        if localTools.pythonToolEnabled {
+            names.insert(qualified(LocalToolExecutor.pythonNamespace, "run"))
+        }
+        if localTools.screenToolEnabled {
+            names.insert(qualified(LocalToolExecutor.screenNamespace, "look"))
+        }
+        if settings.fileToolEnabled {
+            for name in ["find", "read", "search", "hash", "hex"] {
+                names.insert(qualified(MachineToolExecutor.fileNamespace, name))
+            }
+        }
+        if settings.shellToolEnabled {
+            names.insert(qualified(MachineToolExecutor.shellNamespace, "run"))
+        }
+        for toolName in ["git_status", "git_diff", "git_log", "git_stage", "git_commit", "git_fetch", "git_pull", "git_push"]
+        where settings.chatGitPermissions.allows(toolName) {
+            names.insert(qualified(GitTools.namespace, toolName))
+        }
+        if settings.calculatorToolEnabled {
+            names.insert(qualified(CalculatorTool.namespace, CalculatorTool.name))
+        }
+        return names
     }
 
     /// The calculator panel's session, shared by the Calculator tab so entries
@@ -4352,6 +4434,12 @@ final class AIChatManager: ObservableObject {
                     guard mcp.enabledServers.contains(where: { $0.config.name == namespace }) else {
                         throw LocalToolError.invalidArguments("Unknown tool '\(qualifiedName)'.")
                     }
+                    // A tool reached from the deferred pool — a `code__execute`
+                    // script can, now that the catalog lists it — stays
+                    // declared from here on, exactly as a `tool_search` hit
+                    // would. Otherwise the model could call it in a script and
+                    // then be told "unknown tool" on the direct follow-up.
+                    if settings.mcpToolsDeferred { loadedDeferredToolNames.insert(qualifiedName) }
                     let raw = try await mcp.callTool(
                         serverName: namespace, toolName: toolName, arguments: arguments
                     )
@@ -4545,7 +4633,17 @@ final class AIChatManager: ObservableObject {
         // description was built from: a skill or MCP server may have changed
         // since. It also drops `execute` and `ask_question` again, so a script
         // cannot reach them by name even if the model writes one.
-        let offered = await availableTools()
+        //
+        // The deferred pool is included. With Lazy MCP tools on, a server's
+        // tools are withheld from the declarations behind `agent__tool_search`
+        // — which a script is not allowed to call — so without this a script
+        // could not reach any MCP tool at all, while the prompt promised that
+        // "a code__execute script can also call any of them without loading".
+        // Each nested call still goes through `executeTool`, so a writer a
+        // script should not reach is stopped there, exactly as a direct call
+        // would be.
+        let loadout = await availableToolLoadout()
+        let offered = loadout.declared + loadout.deferred
         let callable = offered.filter { AgentHarnessTools.codeModeCanCall($0.qualifiedName) }
         let exposed = callable.map { tool in
             // `qualifiedName` is `namespace__name`, and a name may itself
@@ -4560,6 +4658,12 @@ final class AIChatManager: ObservableObject {
         let allowed = Set(callable.map { $0.qualifiedName })
 
         let runner = CodeModeRunner()
+        // The script's synchronous parts run on the main actor (nested calls
+        // raise approval cards there), so a script that computes for a few
+        // seconds looks like a hang unless the panel says what is happening.
+        // `CodeModeRunner` runs the interpreter under a watchdog and yields
+        // between pump slices, so the window still redraws.
+        liveStatus = "Running a code__execute script…"
         let outcome = await runner.run(
             code: code,
             tools: exposed,

@@ -138,6 +138,53 @@ final class CodeModeRunnerTests: XCTestCase {
         XCTAssertTrue(outcome.output.contains("tools."), outcome.output)
     }
 
+    // MARK: - JSON results
+
+    /// Every result is a string. A model that wrote `result.ok` on a JSON
+    /// answer got `undefined`, and `JSON.parse` on plain prose threw — both
+    /// read as "the tool is broken". `tools.parse` makes one line work for
+    /// both kinds of tool.
+    func testParseDecodesJSONResultsAndReturnsNullForProse() async {
+        let outcome = await runner().run(
+            code: """
+            const raw = await tools.calculator.evaluate_math({ expression: '2+2' });
+            const value = tools.parse(raw);
+            const prose = await tools.reference.read_file({ path: 'notes.md' });
+            return { ok: value.ok, result: value.result, prose: tools.parse(prose) };
+            """,
+            tools: tools([("calculator", "evaluate_math"), ("reference", "read_file")])
+        ) { name, _ in
+            name == "calculator__evaluate_math"
+                ? "{\"ok\": true, \"result\": \"4\"}"
+                : "[lines 1-3 of 'notes.md']\njust prose, not JSON"
+        }
+
+        XCTAssertTrue(outcome.output.contains("\"ok\": true"), outcome.output)
+        XCTAssertTrue(outcome.output.contains("\"result\": \"4\""), outcome.output)
+        XCTAssertTrue(outcome.output.contains("\"prose\": null"), outcome.output)
+    }
+
+    func testParseHandlesNonStringAndEmptyInput() async {
+        let outcome = await runner().run(
+            code: "return { empty: tools.parse('   '), number: tools.parse('42'), list: tools.parse('[1,2]'), passed: tools.parse(undefined) }",
+            tools: []
+        ) { _, _ in "" }
+        XCTAssertTrue(outcome.output.contains("\"empty\": null"), outcome.output)
+        XCTAssertTrue(outcome.output.contains("\"number\": 42"), outcome.output)
+        XCTAssertTrue(outcome.output.contains("\"list\": ["), outcome.output)
+        XCTAssertTrue(outcome.output.contains("\"passed\": null"), outcome.output)
+    }
+
+    /// The string contract the existing tests pin must not change: a prose
+    /// result is still a plain string with its methods intact.
+    func testStringResultsRemainPlainStrings() async {
+        let outcome = await runner().run(
+            code: "const text = await tools.reference.read_file({}); return typeof text + '|' + text.includes('two');",
+            tools: tools([("reference", "read_file")])
+        ) { _, _ in "line one\nline two" }
+        XCTAssertTrue(outcome.output.hasPrefix("string|true"), outcome.output)
+    }
+
     // MARK: - Limits
 
     func testRunawayLoopIsStoppedByTheWatchdog() async {
@@ -264,6 +311,38 @@ final class CodeModePlanBoundaryTests: XCTestCase {
         XCTAssertFalse(AgentHarnessTools.codeModeCanCall("agent__ask_question"))
         XCTAssertTrue(AgentHarnessTools.codeModeCanCall("project__read_file"))
         XCTAssertTrue(AgentHarnessTools.codeModeCanCall("agent__update_plan"))
+        // A script cannot stop to search — it would have to report back and
+        // wait for a round — so the search tool itself stays out of scripts,
+        // which is exactly why the deferred tools must be in the catalog.
+        XCTAssertFalse(AgentHarnessTools.codeModeCanCall("agent__tool_search"))
+    }
+
+    /// With Lazy MCP on, a server's tools are withheld from the declarations
+    /// behind `agent__tool_search` — which a script may not call. The catalog
+    /// is therefore the only place a script can learn their signatures, so
+    /// the deferred pool must be listed, not just the declared tools.
+    func testCatalogListsDeferredToolsTheScriptCanCall() {
+        let declared = [MCPTool(serverName: "project", name: "read_file", description: "d", inputSchema: ["type": "object", "properties": ["path": ["type": "string"]], "required": ["path"]])]
+        let deferred = [MCPTool(serverName: "gitlab", name: "merge_requests", description: "d", inputSchema: ["type": "object", "properties": ["project": ["type": "string"]], "required": ["project"]])]
+        let catalog = (declared + deferred).filter { AgentHarnessTools.codeModeCanCall($0.qualifiedName) }
+        let description = AgentHarnessTools.executeTool(catalog: catalog, computeSeconds: 20).description
+        XCTAssertTrue(description.contains("tools.gitlab: merge_requests(project)"), description)
+        XCTAssertTrue(description.contains("tools.project: read_file(path)"), description)
+        // The shortened-catalog message must not promise that a deferred
+        // tool's signature is declared elsewhere — it is not.
+        let many = (1...120).map { MCPTool(serverName: "srv\($0 % 3)", name: "tool_\($0)", description: "d", inputSchema: ["type": "object"]) }
+        let listing = AgentHarnessTools.catalogListing(many, budget: 200)
+        XCTAssertFalse(listing.contains("also declared to you with its full signature"), listing)
+        XCTAssertTrue(listing.contains("agent__tool_search"), listing)
+    }
+
+    /// The description tells the model what every result is: a text string,
+    /// with `tools.parse` for the JSON ones. Without that line a model wrote
+    /// `result.ok` / `JSON.parse(result)` and called the tool broken.
+    func testDescriptionStatesTheStringContractAndParseHelper() {
+        let description = AgentHarnessTools.executeTool(catalog: [], computeSeconds: 20).description
+        XCTAssertTrue(description.contains("Every result is a text string"), description)
+        XCTAssertTrue(description.contains("tools.parse(text)"), description)
     }
 
     func testCatalogListingDegradesPastTheBudget() {

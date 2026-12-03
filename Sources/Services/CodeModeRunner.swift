@@ -322,6 +322,14 @@ final class CodeModeRunner {
     /// Guards that explain themselves, so a model that reaches for `fetch` or
     /// `require` learns why it cannot rather than getting "undefined is not a
     /// function".
+    ///
+    /// `tools.parse(text)` is the one addition: every tool result is a text
+    /// string (the same text a direct call would show), and several tools
+    /// return JSON in it — the calculator, most MCP servers, `file__hex`.
+    /// A model that wrote `result.ok` or `JSON.parse(result)` on a plain
+    /// string got a TypeError or a parse error and called the tool broken.
+    /// `parse` returns the decoded value when the text is JSON and `null`
+    /// otherwise, so one line works for both kinds of tool.
     nonisolated static let prologue = """
     (function () {
       "use strict";
@@ -331,6 +339,16 @@ final class CodeModeRunner {
       ["fetch", "XMLHttpRequest", "require", "importScripts", "setTimeout", "setInterval", "process"].forEach((name) => {
         try { Object.defineProperty(globalThis, name, { value: deny(name), writable: false, configurable: false }); } catch (error) {}
       });
+      // Every tool result is text. Tools that return JSON (calculator, most
+      // MCP servers) can be decoded with this; non-JSON text gives null.
+      globalThis.__typstedit_parse = function (text) {
+        if (typeof text !== "string") return text === undefined ? null : text;
+        const trimmed = text.trim();
+        if (!trimmed.length) return null;
+        const first = trimmed[0];
+        if (!(first === "{" || first === "[" || first === '"' || /^-?\\d/.test(trimmed) || trimmed === "true" || trimmed === "false" || trimmed === "null")) return null;
+        try { return JSON.parse(trimmed); } catch (error) { return null; }
+      };
     })();
     """
 
@@ -559,6 +577,15 @@ final class Bridge: @unchecked Sendable {
             }
             namespace.setObject(function, forKeyedSubscript: tool.name as NSString)
         }
+        // `tools.parse(text)`: every result is text, and this decodes the
+        // tools that return JSON in it (see the prologue). Resolved at call
+        // time, so it does not matter that the prologue runs after this.
+        let parse: @convention(block) (JSValue) -> JSValue = { text in
+            guard let helper = context.objectForKeyedSubscript("__typstedit_parse"),
+                  !helper.isUndefined else { return JSValue(nullIn: context)! }
+            return helper.call(withArguments: [text])
+        }
+        root.setObject(parse, forKeyedSubscript: "parse" as NSString)
         context.setObject(root, forKeyedSubscript: "tools" as NSString)
     }
 
