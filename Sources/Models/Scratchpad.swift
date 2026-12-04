@@ -20,8 +20,9 @@ import Foundation
 ///
 /// ```
 /// ~/Library/Application Support/TypstEdit/Scratch/<session id>/
-///   notes.md        what `agent__think` appends to
-///   findings.md     what a `delegate_task` subagent reported
+///   notes.md              what `agent__think` appends to
+///   findings.md           what a `delegate_task` subagent reported
+///   subagent-notes-*.md   one run's own notes, salvaged when it runs out
 /// ```
 ///
 /// One folder per conversation, so a chat's scratch can be deleted with the
@@ -41,6 +42,29 @@ enum Scratchpad {
     /// prefix so `removeParallelFindings` — which clears the *last round's*
     /// parallel reports — cannot delete a report the model has not collected.
     static let backgroundFindingsPrefix = "findings-job-"
+
+    /// The prefix of one subagent run's own working notes
+    /// (`subagent-notes-<token>.md`).
+    ///
+    /// A read-only subagent is the run that most often goes in circles, so it
+    /// is the one that most needs somewhere to write a partial result down.
+    /// It gets its own file rather than sharing `notes.md` for two reasons:
+    /// the parent's notes stay the parent's, and two runs that overlap (a
+    /// background job beside a `delegate_parallel` round) never write to the
+    /// same file. The token is unique per run, so a run can never inherit a
+    /// previous one's notes after a relaunch.
+    ///
+    /// These files are per-run working state, not chat scratch: `listFiles`
+    /// hides them from the parent's manifest and the recall index, and each
+    /// run deletes its own when it concludes. The prefix sits outside
+    /// `findings-`, so a later parallel round cannot delete notes a running
+    /// subagent is still writing to.
+    static let subagentNotesPrefix = "subagent-notes-"
+
+    /// A fresh notes file name for one subagent run.
+    nonisolated static func newSubagentNotesName() -> String {
+        "\(subagentNotesPrefix)\(UUID().uuidString.prefix(8)).md"
+    }
 
     /// One background job's report file name.
     nonisolated static func backgroundFindingsName(number: Int) -> String {
@@ -63,11 +87,18 @@ enum Scratchpad {
     static let maxFileChars = 400_000
 
     nonisolated static func directory(for sessionID: UUID) -> URL {
+        if let directoryOverride { return directoryOverride.appendingPathComponent(sessionID.uuidString, isDirectory: true) }
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         return appSupport
             .appendingPathComponent("TypstEdit/Scratch", isDirectory: true)
             .appendingPathComponent(sessionID.uuidString, isDirectory: true)
     }
+
+    /// Where scratch folders go, ahead of the real Application Support path.
+    /// For tests only: a test runner must never write into the user's
+    /// scratch folder (and a test that asserts a file it wrote must not read
+    /// whatever a real chat left behind).
+    nonisolated(unsafe) static var directoryOverride: URL?
 
     nonisolated static func fileURL(for sessionID: UUID, name: String) -> URL {
         directory(for: sessionID).appendingPathComponent(name, isDirectory: false)
@@ -79,11 +110,17 @@ enum Scratchpad {
     ///
     /// The heading is written for the first note on a topic and skipped for
     /// later ones, so a run of related notes reads as one section.
+    ///
+    /// `file` is the chat's `notes.md` by default. A subagent run passes its
+    /// own `newSubagentNotesName()` instead, so a worker's notes stay its
+    /// own and a `delegate_parallel` round's four workers do not interleave
+    /// into a file the parent also writes to.
     @discardableResult
     nonisolated static func appendNote(
         _ thought: String,
         topic: String?,
         to sessionID: UUID,
+        file: String = notesFileName,
         date: Date = Date()
     ) throws -> (bytes: Int, entries: Int) {
         let trimmed = thought.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -94,7 +131,7 @@ enum Scratchpad {
             throw ScratchpadError.noteTooLong(trimmed.count, maxNoteChars)
         }
 
-        let url = fileURL(for: sessionID, name: notesFileName)
+        let url = fileURL(for: sessionID, name: file)
         try ensureDirectory(for: sessionID)
 
         let existing = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
@@ -113,6 +150,22 @@ enum Scratchpad {
             bytes: updated.utf8.count,
             entries: updated.components(separatedBy: "\n### ").count
         )
+    }
+
+    /// The whole text of one scratch file, or `nil` when it is missing or
+    /// blank. Used to salvage a subagent run's notes into its report.
+    nonisolated static func notesText(_ name: String, for sessionID: UUID) -> String? {
+        let url = fileURL(for: sessionID, name: name)
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Deletes one scratch file. A subagent run calls this before it starts
+    /// (so it cannot inherit notes under the same name) and when it ends (so
+    /// per-run notes do not accumulate).
+    nonisolated static func remove(_ name: String, for sessionID: UUID) {
+        try? FileManager.default.removeItem(at: fileURL(for: sessionID, name: name))
     }
 
     /// Saves a subagent's findings so they can be recalled later. Replaces
@@ -165,6 +218,11 @@ enum Scratchpad {
     }
 
     /// Every scratch file, newest first, for the manifest and the index.
+    ///
+    /// A subagent run's own notes (`subagent-notes-…`) are excluded: they are
+    /// that run's working state, not the chat's scratch, and a half-written
+    /// note from a worker is exactly the kind of text the parent's manifest
+    /// must not start quoting as if it were a finished finding.
     nonisolated static func listFiles(for sessionID: UUID) -> [ScratchFile] {
         let directory = directory(for: sessionID)
         guard let entries = try? FileManager.default.contentsOfDirectory(
@@ -174,6 +232,7 @@ enum Scratchpad {
         ) else { return [] }
 
         return entries.compactMap { url -> ScratchFile? in
+            guard !url.lastPathComponent.hasPrefix(subagentNotesPrefix) else { return nil }
             let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             let size = values?.fileSize ?? 0
             guard size <= maxFileChars else { return nil }

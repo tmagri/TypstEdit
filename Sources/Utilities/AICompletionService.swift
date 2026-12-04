@@ -355,6 +355,16 @@ final class AICompletionService: ObservableObject {
         stallTimeoutSeconds: Int = 90,
         onToolCall: (@MainActor (String, String) -> Void)? = nil,
         onToolRefused: (@MainActor (String, String, String) -> Void)? = nil,
+        /// Asked before each tool call runs. A non-nil answer is returned to
+        /// the model instead of running the call, exactly like the repeat
+        /// guard's refusal. Used by a read-only subagent's progress guard to
+        /// stop further reading once it has gone round in circles.
+        toolGuard: (@MainActor (_ name: String, _ argumentsJSON: String) -> String?)? = nil,
+        /// Called once per tool round with the qualified names it called and
+        /// returns a harness note to attach to the round's newest tool result,
+        /// or `nil`. The subagent progress guard uses this to ask the model to
+        /// write down what it has before reading further.
+        onToolRound: (@MainActor ([String]) -> String?)? = nil,
         /// Drains any steering input the user sent while this turn was
         /// running. Called at each tool-round boundary; the returned text is
         /// attached to the round's newest tool result as a harness note, so
@@ -901,6 +911,10 @@ final class AICompletionService: ObservableObject {
                         guard repeatGuard.refusal(name: call.name, argumentsJSON: call.argumentsJSON) == nil else {
                             return false
                         }
+                        // A withdrawn read must not slip in through a batch.
+                        guard toolGuard?(call.name, call.argumentsJSON) == nil else {
+                            return false
+                        }
                         // TypstEdit's own tools answer from a fixed set; an
                         // MCP tool only overlaps when the user allowed that
                         // server to and the server annotated the tool
@@ -973,6 +987,12 @@ final class AICompletionService: ObservableObject {
                         messages.append(.toolResult(AIToolResult(callID: call.id, name: call.name, output: note)))
                         continue
                     }
+                    // A subagent's progress guard can withdraw reading here.
+                    if let note = toolGuard?(call.name, call.argumentsJSON) {
+                        onToolRefused?(call.name, call.argumentsJSON, note)
+                        messages.append(.toolResult(AIToolResult(callID: call.id, name: call.name, output: note)))
+                        continue
+                    }
 
                     onToolCall?(call.name, call.argumentsJSON)
                     let output: String
@@ -1006,6 +1026,17 @@ final class AICompletionService: ObservableObject {
                         messages[lastToolResultIndex] = .toolResult(result)
                     }
                     onReasoningDelta?("\n\n[The user sent steering input while you were working — it is attached to the last tool result.]\n\n")
+                }
+                // A round-level note (a subagent's "write down what you have"
+                // nudge) rides on the newest tool result too, so the model reads
+                // it before its next request. It is attached last so it is the
+                // final instruction in the history.
+                if let lastToolResultIndex,
+                   let note = onToolRound?(calls.map(\.name)),
+                   !note.isEmpty,
+                   case .toolResult(var result) = messages[lastToolResultIndex] {
+                    result.output += "\n\n" + note
+                    messages[lastToolResultIndex] = .toolResult(result)
                 }
                 continue
             }

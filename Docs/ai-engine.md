@@ -104,6 +104,18 @@ per-conversation files.
     set (`runCodeMode`), or they are unreachable from a script while the
     prompt says a script can call them. Every nested result is a text string;
     `tools.parse(text)` decodes the JSON ones.
+14. **A research subagent is forced to write before it circles.**
+    `SubagentProgressGuard` counts tool rounds in which nothing was written
+    down (`agent__think` is the only progress call it counts). At the soft
+    limit it asks the run to record what it has; at the hard limit it refuses
+    every further read through `toolGuard`, so the run must turn its notes
+    into findings instead of looping until the turn budget runs out. The run
+    writes to its own `subagent-notes-<token>.md`, not the chat's `notes.md`
+    (`executeTool(subagentNotesFile:)`); those files are hidden from the
+    parent's manifest and recall (`Scratchpad.listFiles`), and are salvaged
+    into the report if the run is cut off. A case review passes
+    `goalDirected: false` and keeps its throw-on-failure path, so a partial
+    review still resumes instead of being answered from half-written notes.
 
 ## Settings
 

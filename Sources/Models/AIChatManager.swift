@@ -1293,7 +1293,8 @@ final class AIChatManager: ObservableObject {
                     // review round, re-grepping the same four files long after
                     // it had everything it needed. The cap is the batch's size,
                     // so a review stays a review.
-                    maxTurns: CaseFile.reviewTurnLimit
+                    maxTurns: CaseFile.reviewTurnLimit,
+                    goalDirected: false
                 )
             } catch {
                 // Cancellation is the user's, and must end the call, not be
@@ -4023,7 +4024,7 @@ final class AIChatManager: ObservableObject {
     /// service. `isSubagent` marks rows made inside a `delegate_task` run and
     /// enforces its read-only allowlist; Plan mode is enforced for both the
     /// main agent and the subagent.
-    private func executeTool(qualifiedName: String, argumentsJSON: String, isSubagent: Bool = false) async -> String {
+    private func executeTool(qualifiedName: String, argumentsJSON: String, isSubagent: Bool = false, subagentNotesFile: String? = nil) async -> String {
         guard let toolRow = beginToolRow(qualifiedName: qualifiedName, argumentsJSON: argumentsJSON, isSubagent: isSubagent) else {
             return "Error: unknown tool \(qualifiedName)"
         }
@@ -4144,16 +4145,26 @@ final class AIChatManager: ObservableObject {
                 guard let thought = arguments["thought"] as? String else {
                     throw LocalToolError.invalidArguments("thought is required")
                 }
+                // A subagent run writes to its own notes file, not the chat's:
+                // its notes are its own working state, and a run that was cut
+                // off must leave what it verified where its own report can
+                // salvage it.
+                let notesFile = subagentNotesFile ?? Scratchpad.notesFileName
                 let result = try Scratchpad.appendNote(
                     thought,
                     topic: arguments["topic"] as? String,
-                    to: session.id
+                    to: session.id,
+                    file: notesFile
                 )
                 // Report the size, never the contents: the note is already
                 // the model's own text, and echoing the whole file back on
                 // every call is how a scratchpad becomes a token sink.
                 invalidateScratchSources()
-                output = "Noted — \(Scratchpad.notesFileName) is now \(Scratchpad.sizeLabel(result.bytes)) (\(result.entries) note\(result.entries == 1 ? "" : "s")). It is searchable with recall and readable with scratch_read if it leaves your context."
+                if subagentNotesFile != nil {
+                    output = "Noted — \(notesFile) is now \(Scratchpad.sizeLabel(result.bytes)) (\(result.entries) note\(result.entries == 1 ? "" : "s")). It counts as progress: you may keep reading, and whatever you write here is kept even if the run is stopped."
+                } else {
+                    output = "Noted — \(Scratchpad.notesFileName) is now \(Scratchpad.sizeLabel(result.bytes)) (\(result.entries) note\(result.entries == 1 ? "" : "s")). It is searchable with recall and readable with scratch_read if it leaves your context."
+                }
 
             case "agent__scratch_read":
                 let arguments = try JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any] ?? [:]
@@ -4702,12 +4713,20 @@ final class AIChatManager: ObservableObject {
     /// `systemPrompt` replaces the research brief's framing for a subagent
     /// with a different job (the case review's opposing counsel); the
     /// read-only tool set is the same either way.
+    ///
+    /// `goalDirected` is true for the research jobs (delegate_task,
+    /// delegate_background, delegate_parallel) where "write down what you
+    /// have" is the right hard stop for a run that circles. It is false for a
+    /// case review, whose error path must still throw so the review's already
+    /// banked verdicts are kept and a later batch resumes — a review that is
+    /// answered from half-written notes would mark items unjudged.
     private func runSubagent(
         task: String,
         files: [String],
         systemPrompt customSystemPrompt: String? = nil,
         status: String = "Delegating to a read-only subagent…",
-        maxTurns turnCap: Int? = nil
+        maxTurns turnCap: Int? = nil,
+        goalDirected: Bool = true
     ) async throws -> String {
         guard delegateDepth == 0 else {
             throw LocalToolError.invalidArguments("Subagents can't delegate further. Do the remaining work yourself.")
@@ -4720,7 +4739,8 @@ final class AIChatManager: ObservableObject {
             systemPrompt: customSystemPrompt,
             status: status,
             workerID: nil,
-            maxTurns: turnCap
+            maxTurns: turnCap,
+            goalDirected: goalDirected
         )
     }
 
@@ -4743,7 +4763,8 @@ final class AIChatManager: ObservableObject {
         systemPrompt customSystemPrompt: String? = nil,
         status: String,
         workerID: UUID?,
-        maxTurns turnCap: Int? = nil
+        maxTurns turnCap: Int? = nil,
+        goalDirected: Bool = true
     ) async throws -> String {
 
         // Filter the live tool list down to the read-only allowlist, so
@@ -4753,8 +4774,17 @@ final class AIChatManager: ObservableObject {
         // Filter the live tool list down to the read-only allowlist, so
         // writers are never even offered; `validateToolAccess` re-checks the
         // same list at dispatch in case the model invents a name.
-        let subTools = offered.filter {
+        var subTools = offered.filter {
             (try? Self.validateToolAccess(qualifiedName: $0.qualifiedName, isSubagent: true)) != nil
+        }
+        // A research subagent always gets agent__think, even when the chat's
+        // own scratchpad toggle is off: it writes to the run's own notes file
+        // (not the chat's), it is the only way the run can keep anything, and
+        // the progress guard's hard stop would otherwise leave it unable to
+        // read *and* unable to write. The file is deleted when the run ends.
+        if goalDirected,
+           !subTools.contains(where: { $0.qualifiedName == AgentHarnessTools.thinkQualifiedName }) {
+            subTools.append(AgentHarnessTools.thinkTool)
         }
 
         var prompt = "Task: \(task)"
@@ -4762,13 +4792,52 @@ final class AIChatManager: ObservableObject {
             prompt += "\n\nStart with these files: \(files.joined(separator: ", "))"
         }
 
-        let systemPrompt = customSystemPrompt ?? """
+        let researchPrompt = """
         You are a read-only research subagent working inside TypstEdit, the user's writing app. A larger chat delegated this job to you, but you cannot see its conversation — everything you need is in the task brief.
 
         Use the available tools to read and search the user's open project or notebook, read files anywhere on disk with the file tools, fetch a public web page when the brief needs it, evaluate math exactly, and read the files inside enabled skills. You cannot write or edit files, run Python or shell commands, capture the screen, or delegate further. For a long document, map it first (project__get_outline or file__read with outline: true) or grep for the topic, then read only the sections you need. Stop as soon as you can answer the brief.
 
+        Your one way to keep something is agent__think: write down each fact or quote you verify, with the file path and line, as you establish it. That is your scratchpad — nothing else you do is remembered if this run stops part-way, so a note you write survives a timeout and becomes part of what the chat can use. Do not narrate every read; write the facts worth keeping the moment you have them.
+
         Reply with findings only: verified facts, short verbatim quotes where exact wording matters, and the file paths they came from. Be concise. If you couldn't find something, say so plainly instead of guessing.
         """
+        let systemPrompt = customSystemPrompt ?? researchPrompt
+
+        // The run's own notes file. A research subagent is the run most likely
+        // to circle, and it also has the least durable memory: if it is cut off
+        // by the turn cap or a timeout, nothing it read is kept. Giving it a
+        // file of its own — made fresh for this run so it cannot inherit a
+        // previous one — is what lets a partial result be salvaged into the
+        // findings below. A case review (`goalDirected == false`) keeps the
+        // chat's notes.md and its throw-on-failure path, because its error must
+        // still reach the caller so banked batches are preserved.
+        let notesFile = goalDirected
+            ? Scratchpad.newSubagentNotesName()
+            : Scratchpad.notesFileName
+        let progressGuard: SubagentProgressGuard? = goalDirected
+            ? SubagentProgressGuard()
+            : nil
+        if goalDirected {
+            Scratchpad.remove(notesFile, for: session.id)
+        }
+
+        // A cut-off research run still has whatever it wrote. Salvaging it here
+        // is the difference between "the subagent stopped and left nothing" and
+        // "it found three of the five things and the parent can see which two it
+        // still needs". No-op for a case review.
+        func salvageNotesIfAny(_ report: String) -> String {
+            guard goalDirected else { return report }
+            defer { Scratchpad.remove(notesFile, for: session.id) }
+            guard let notes = Scratchpad.notesText(notesFile, for: session.id) else {
+                return report
+            }
+            let trimmed = report.trimmingCharacters(in: .whitespacesAndNewlines)
+            let notesBlock = """
+            NOTES WRITTEN DURING THE RUN (kept because the run did not finish on its own):
+            \(notes)
+            """
+            return trimmed.isEmpty ? notesBlock : "\(trimmed)\n\n---\n\n\(notesBlock)"
+        }
 
         if let workerID {
             updateWorker(workerID) { $0.status = status }
@@ -4785,66 +4854,105 @@ final class AIChatManager: ObservableObject {
         } else {
             parallelReads = nil
         }
-        return try await service.fetchCompletionWithTools(
-            systemPrompt: systemPrompt,
-            prompt: prompt,
-            maxTokens: settings.effectiveChatMaxTokens,
-            maxTokensCeiling: settings.chatMaxTokensCeiling,
-            maxTurns: turns > 0 ? turns : nil,
-            tools: subTools,
-            // The repeat guard runs on the same model as the main chat, so
-            // its limit follows the model's override too.
-            repeatCallLimit: settings.effectiveRepeatCallLimit(for: resolvedModelContext()),
-            autoContinueAttempts: requestRetries.autoContinue,
-            autoContinueUnlimited: requestRetries.autoContinueUnlimited,
-            // Its own budget: a subagent is a separate job with its own turn
-            // cap, so spending the chat's attempts on it would make the chat's
-            // count depend on how much research it delegated.
-            transportRetries: requestRetries.transport,
-            waitForNetwork: requestRetries.waitForNetwork,
-            repetitionGuardEnabled: settings.chatRepetitionGuardEnabled,
-            stallTimeoutSeconds: settings.stallTimeoutSeconds,
-            onToolRefused: { [weak self] qualifiedName, argumentsJSON, note in
-                self?.appendRefusedToolRow(
-                    qualifiedName: qualifiedName, argumentsJSON: argumentsJSON,
-                    note: note, isSubagent: true
-                )
-            },
-            onReasoningDelta: { [weak self] piece in
-                // A lone subagent's thinking shares the live box with the main
-                // agent's, so the panel keeps showing progress while it runs.
-                // A parallel worker's goes to its own row: four streams in one
-                // buffer would tangle together and hide which job stalled.
-                guard let self else { return }
-                if let workerID {
-                    self.appendWorkerReasoning(piece, to: workerID)
-                } else {
-                    self.liveReasoningBuffer += piece
-                    self.scheduleLiveFlush()
+        let report: String
+        do {
+            report = try await service.fetchCompletionWithTools(
+                systemPrompt: systemPrompt,
+                prompt: prompt,
+                maxTokens: settings.effectiveChatMaxTokens,
+                maxTokensCeiling: settings.chatMaxTokensCeiling,
+                maxTurns: turns > 0 ? turns : nil,
+                tools: subTools,
+                // The repeat guard runs on the same model as the main chat, so
+                // its limit follows the model's override too.
+                repeatCallLimit: settings.effectiveRepeatCallLimit(for: resolvedModelContext()),
+                autoContinueAttempts: requestRetries.autoContinue,
+                autoContinueUnlimited: requestRetries.autoContinueUnlimited,
+                // Its own budget: a subagent is a separate job with its own turn
+                // cap, so spending the chat's attempts on it would make the chat's
+                // count depend on how much research it delegated.
+                transportRetries: requestRetries.transport,
+                waitForNetwork: requestRetries.waitForNetwork,
+                repetitionGuardEnabled: settings.chatRepetitionGuardEnabled,
+                stallTimeoutSeconds: settings.stallTimeoutSeconds,
+                onToolRefused: { [weak self] qualifiedName, argumentsJSON, note in
+                    self?.appendRefusedToolRow(
+                        qualifiedName: qualifiedName, argumentsJSON: argumentsJSON,
+                        note: note, isSubagent: true
+                    )
+                },
+                // Force the write: once reading has been stopped, every read is
+                // refused and the model is told to record and answer.
+                toolGuard: { qualifiedName, _ in
+                    progressGuard?.refusalNote(for: qualifiedName)
+                },
+                // Ask for the write: after a run of reading rounds, nudge the model
+                // to keep what it has before it reads any further.
+                onToolRound: { names in
+                    progressGuard?.recordRound(names)
+                },
+                onReasoningDelta: { [weak self] piece in
+                    // A lone subagent's thinking shares the live box with the main
+                    // agent's, so the panel keeps showing progress while it runs.
+                    // A parallel worker's goes to its own row: four streams in one
+                    // buffer would tangle together and hide which job stalled.
+                    guard let self else { return }
+                    if let workerID {
+                        self.appendWorkerReasoning(piece, to: workerID)
+                    } else {
+                        self.liveReasoningBuffer += piece
+                        self.scheduleLiveFlush()
+                    }
+                },
+                onStatus: { [weak self] status in
+                    guard let self else { return }
+                    if let workerID {
+                        // A nil status clears the parent's line; a worker's row
+                        // keeps its last words instead of going blank.
+                        if let status { self.updateWorker(workerID) { $0.status = status } }
+                    } else {
+                        self.liveStatus = status
+                    }
+                },
+                onUsage: { [weak self] usage in
+                    self?.recordUsage(usage, pricing: self?.resolvedModelContext().pricing?.tokenPricing)
+                },
+                model: resolvedModelContext(),
+                executeParallel: parallelReads,
+                executeTool: { [weak self] qualifiedName, argumentsJSON in
+                    guard let self else { return "Error: agent gone." }
+                    return await self.executeTool(
+                        qualifiedName: qualifiedName, argumentsJSON: argumentsJSON,
+                        isSubagent: true, subagentNotesFile: notesFile
+                    )
                 }
-            },
-            onStatus: { [weak self] status in
-                guard let self else { return }
-                if let workerID {
-                    // A nil status clears the parent's line; a worker's row
-                    // keeps its last words instead of going blank.
-                    if let status { self.updateWorker(workerID) { $0.status = status } }
-                } else {
-                    self.liveStatus = status
-                }
-            },
-            onUsage: { [weak self] usage in
-                self?.recordUsage(usage, pricing: self?.resolvedModelContext().pricing?.tokenPricing)
-            },
-            model: resolvedModelContext(),
-            executeParallel: parallelReads,
-            executeTool: { [weak self] qualifiedName, argumentsJSON in
-                guard let self else { return "Error: agent gone." }
-                return await self.executeTool(
-                    qualifiedName: qualifiedName, argumentsJSON: argumentsJSON, isSubagent: true
-                )
+            )
+        } catch {
+            // A research run stopped part way still wrote down whatever it
+            // verified. Handing that back as a report is better than the parent
+            // reading a bare error as "the job found nothing" — unless the user
+            // stopped the run (which must end the turn, not be banked as
+            // findings), or this is a case review (whose throw is what keeps
+            // its already-banked batches and lets a later one resume).
+            guard goalDirected, !AICompletionService.isCancellation(error) else {
+                throw error
             }
-        )
+            guard let notes = Scratchpad.notesText(notesFile, for: session.id) else {
+                Scratchpad.remove(notesFile, for: session.id)
+                throw error
+            }
+            Scratchpad.remove(notesFile, for: session.id)
+            let why = error.localizedDescription
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return """
+            The run did not finish: \(why.isEmpty ? "it stopped before writing its findings" : why)
+
+            These are the notes it wrote before it stopped, so what it did establish is not lost. Check them against the brief: they may answer only part of it.
+
+            \(notes)
+            """
+        }
+        return salvageNotesIfAny(report)
     }
 
     // MARK: - Parallel delegation (agent__delegate_parallel)

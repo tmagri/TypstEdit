@@ -347,6 +347,8 @@ enum AgentHarnessTools {
     /// reasoning must be echoed back unmodified or the request is rejected.
     /// What a harness *can* do is exactly this: give the model somewhere to
     /// write, and read it back when the window no longer holds it.
+    nonisolated static let thinkQualifiedName = "\(namespace)__think"
+
     static var thinkTool: MCPTool { MCPTool(
         serverName: namespace,
         name: "think",
