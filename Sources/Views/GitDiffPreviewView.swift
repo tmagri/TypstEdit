@@ -7,30 +7,62 @@ struct GitDiffLine: Identifiable {
     let id: Int
     let text: String
     let kind: Kind
+    /// Line number in the old (pre-image) file, when this line appears there.
+    let oldLineNumber: Int?
+    /// Line number in the new (post-image) file, when this line appears there.
+    let newLineNumber: Int?
 
     /// Uses hunk state instead of prefixes alone, so an added line that
     /// starts with `++` is not shown as a `+++` file header.
     static func parse(_ diff: String) -> [GitDiffLine] {
         var inHunk = false
+        var oldLine = 0
+        var newLine = 0
         return diff.components(separatedBy: "\n").enumerated().map { index, line in
             let kind: Kind
+            var oldNumber: Int?
+            var newNumber: Int?
             if line.hasPrefix("diff --git ") || line.hasPrefix("diff --cc ") || line.hasPrefix("diff --combined ") {
                 inHunk = false
                 kind = .header
             } else if line.hasPrefix("@@") {
                 inHunk = true
                 kind = .hunk
+                (oldLine, newLine) = hunkStart(line)
             } else if !inHunk {
                 kind = .header
             } else if line.hasPrefix("+") {
                 kind = .added
+                newNumber = newLine
+                newLine += 1
             } else if line.hasPrefix("-") {
                 kind = .removed
+                oldNumber = oldLine
+                oldLine += 1
             } else {
                 kind = .context
+                oldNumber = oldLine
+                newNumber = newLine
+                oldLine += 1
+                newLine += 1
             }
-            return GitDiffLine(id: index, text: line, kind: kind)
+            return GitDiffLine(id: index, text: line, kind: kind, oldLineNumber: oldNumber, newLineNumber: newNumber)
         }
+    }
+
+    /// Reads the starting old/new line numbers from a hunk header, such as
+    /// `@@ -12,5 +12,7 @@`. Falls back to `0` for malformed headers.
+    private static func hunkStart(_ line: String) -> (old: Int, new: Int) {
+        var old = 0
+        var new = 0
+        for token in line.split(separator: " ") {
+            if token.hasPrefix("-"), let value = Int(token.dropFirst().split(separator: ",").first ?? "") {
+                old = value
+            } else if token.hasPrefix("+"), let value = Int(token.dropFirst().split(separator: ",").first ?? "") {
+                new = value
+            }
+        }
+        return (old, new)
     }
 }
 
@@ -46,6 +78,8 @@ struct GitDiffPreviewView: View {
     @State private var diff: String?
     @State private var lines: [GitDiffLine] = []
     @State private var error: String?
+    /// Wraps long lines to the view's width instead of scrolling horizontally.
+    @State private var wrapText = false
     /// The window this view is hosted in (set by `WindowAccessor` below), so
     /// Close works both in a standalone preview window and in a sheet.
     @State private var hostingWindow: NSWindow?
@@ -62,6 +96,11 @@ struct GitDiffPreviewView: View {
                         .foregroundColor(themeManager.secondaryTextColor)
                 }
                 Spacer()
+                Toggle(isOn: $wrapText) {
+                    Image(systemName: "text.wrap")
+                }
+                .toggleStyle(.button)
+                .help("Wrap Long Lines")
                 Button("Copy Diff") {
                     guard let diff else { return }
                     NSPasteboard.general.clearContents()
@@ -109,23 +148,12 @@ struct GitDiffPreviewView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
                 GeometryReader { geometry in
-                    ScrollView([.horizontal, .vertical]) {
+                    // Wrapped text never needs horizontal scrolling; scrolling
+                    // both axes at once made wrapped rows measure oddly.
+                    ScrollView(wrapText ? [.vertical] : [.horizontal, .vertical]) {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(lines.prefix(previewLineLimit)) { line in
-                                Text(line.text.isEmpty ? " " : line.text)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundColor(color(for: line.kind))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 1)
-                                    // Single line, never wrapped: long lines
-                                    // grow past the window and scroll.
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    // Width goes on each row so it re-measures
-                                    // on every window resize; a wrapper-level
-                                    // width kept a stale, "thin" column that
-                                    // did not flex.
-                                    .frame(minWidth: geometry.size.width, alignment: .leading)
-                                    .background(background(for: line.kind))
+                                row(for: line, minWidth: geometry.size.width)
                             }
                             if lines.count > previewLineLimit {
                                 Text("Preview limited to \(previewLineLimit) lines. Use Copy Diff for the full text.")
@@ -141,6 +169,41 @@ struct GitDiffPreviewView: View {
         } else {
             ProgressView("Loading changes…").frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    @ViewBuilder
+    private func row(for line: GitDiffLine, minWidth: CGFloat) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            lineNumberGutter(for: line)
+            Text(line.text.isEmpty ? " " : line.text)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundColor(color(for: line.kind))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 1)
+                // Wrapped rows grow to the available width and let the text
+                // flow; unwrapped rows stay single-line and scroll instead.
+                .fixedSize(horizontal: !wrapText, vertical: false)
+                .frame(maxWidth: wrapText ? .infinity : nil, alignment: .leading)
+        }
+        // Width goes on each row so it re-measures on every window resize;
+        // a wrapper-level width kept a stale, "thin" column that did not flex.
+        .frame(minWidth: minWidth, alignment: .leading)
+        .background(background(for: line.kind))
+    }
+
+    /// Fixed-width old/new line-number columns, GitHub-diff style. Header and
+    /// hunk lines have no line numbers, so both columns stay blank.
+    private func lineNumberGutter(for line: GitDiffLine) -> some View {
+        HStack(spacing: 6) {
+            Text(line.oldLineNumber.map(String.init) ?? "")
+                .frame(width: 32, alignment: .trailing)
+            Text(line.newLineNumber.map(String.init) ?? "")
+                .frame(width: 32, alignment: .trailing)
+        }
+        .font(.system(size: 10, design: .monospaced))
+        .foregroundColor(themeManager.secondaryTextColor)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 1)
     }
 
     private func load() async {
