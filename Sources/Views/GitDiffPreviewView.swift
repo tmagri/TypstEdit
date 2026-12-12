@@ -97,7 +97,7 @@ struct GitDiffPreviewView: View {
                 }
                 Spacer()
                 Toggle(isOn: $wrapText) {
-                    Image(systemName: "text.wrap")
+                    Label("Wrap", systemImage: "text.wrap")
                 }
                 .toggleStyle(.button)
                 .help("Wrap Long Lines")
