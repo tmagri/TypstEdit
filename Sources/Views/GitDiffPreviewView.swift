@@ -86,6 +86,21 @@ struct GitDiffPreviewView: View {
 
     private let previewLineLimit = 3000
 
+    /// The gutter's total width: two 32pt line-number columns, the spacing
+    /// between them, and their horizontal padding.
+    private let gutterWidth: CGFloat = 32 + 32 + 6 + 6 + 6
+    /// The text's own horizontal padding, on both sides.
+    private let textHorizontalPadding: CGFloat = 24
+    /// A monospaced character's rendered width at the diff's font size.
+    /// `LazyVStack` only measures the rows it has materialized, so its
+    /// scrollable width can undershoot the longest line and clip it out of
+    /// reach. Computing the exact width up front, instead of relying on each
+    /// row's intrinsic size, keeps every line reachable by scrolling.
+    private static let monospacedCharacterWidth: CGFloat = {
+        let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        return ("0" as NSString).size(withAttributes: [.font: font]).width
+    }()
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
@@ -148,12 +163,18 @@ struct GitDiffPreviewView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
                 GeometryReader { geometry in
+                    // Computed once for every row, rather than measured from
+                    // each row's own intrinsic size: `LazyVStack` only knows
+                    // about the rows it has materialized, so a width derived
+                    // from on-screen rows alone can be narrower than the
+                    // longest line and leave it unreachable by scrolling.
+                    let rowWidth = max(geometry.size.width, contentWidth)
                     // Wrapped text never needs horizontal scrolling; scrolling
                     // both axes at once made wrapped rows measure oddly.
                     ScrollView(wrapText ? [.vertical] : [.horizontal, .vertical]) {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(lines.prefix(previewLineLimit)) { line in
-                                row(for: line, minWidth: geometry.size.width)
+                                row(for: line, width: wrapText ? geometry.size.width : rowWidth)
                             }
                             if lines.count > previewLineLimit {
                                 Text("Preview limited to \(previewLineLimit) lines. Use Copy Diff for the full text.")
@@ -171,8 +192,17 @@ struct GitDiffPreviewView: View {
         }
     }
 
+    /// The exact width needed to show every line in full: the longest
+    /// line's text plus the gutter and the text's own padding.
+    private var contentWidth: CGFloat {
+        let longestLine = lines.prefix(previewLineLimit).map(\.text.count).max() ?? 0
+        // A small safety margin: character-count measurement only
+        // approximates the rendered width, and this must never truncate.
+        return gutterWidth + textHorizontalPadding + CGFloat(longestLine) * Self.monospacedCharacterWidth + 8
+    }
+
     @ViewBuilder
-    private func row(for line: GitDiffLine, minWidth: CGFloat) -> some View {
+    private func row(for line: GitDiffLine, width: CGFloat) -> some View {
         HStack(alignment: .top, spacing: 0) {
             lineNumberGutter(for: line)
             Text(line.text.isEmpty ? " " : line.text)
@@ -180,14 +210,14 @@ struct GitDiffPreviewView: View {
                 .foregroundColor(color(for: line.kind))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 1)
-                // Wrapped rows grow to the available width and let the text
-                // flow; unwrapped rows stay single-line and scroll instead.
-                .fixedSize(horizontal: !wrapText, vertical: false)
-                .frame(maxWidth: wrapText ? .infinity : nil, alignment: .leading)
+                // Wrapped rows let the text flow to the next line; unwrapped
+                // rows stay single-line, since `width` already fits them.
+                .lineLimit(wrapText ? nil : 1)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        // Width goes on each row so it re-measures on every window resize;
-        // a wrapper-level width kept a stale, "thin" column that did not flex.
-        .frame(minWidth: minWidth, alignment: .leading)
+        // A precomputed, explicit width, so every row — on screen or not —
+        // agrees on how wide the scrollable content is.
+        .frame(width: width, alignment: .leading)
         .background(background(for: line.kind))
     }
 
