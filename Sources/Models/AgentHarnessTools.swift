@@ -506,6 +506,8 @@ enum AgentHarnessTools {
             Rules:
             - `await` and `return` work at the top level. Run independent calls together with `await Promise.all([...])`; a call that needs another's result must wait for it.
             - A tool that fails rejects the promise, so wrap calls in `try`/`catch` when a failure is possible (a declined approval, a missing file). Every call is still shown to the user for approval exactly as it would be on its own.
+            - Use the argument names the catalog shows, exactly. An argument a tool does not declare is refused with the list it does take, and nothing runs — do not guess a name a second time. `search("plain words")` finds a tool by name or description when the catalog above is only a summary; each hit carries the callable path, its signature, and its description.
+            - MCP server tools are listed under their own namespace (`tools.<server>.<name>`), including deferred ones `agent__tool_search` has not loaded: call one by name inside a script without loading it first.
             - Every result is a text string — the same text a direct call would return, window headers included. Tools that answer in JSON (calculator, most MCP servers, `file__hex`) can be decoded with `tools.parse(text)`, which returns the decoded value or `null` when the text is not JSON; do not call `.map`/`.path` on the raw string or `JSON.parse` it unguarded.
             - Return the smallest thing that answers the question — a count, a filtered array, a few lines. Returning a whole file defeats the purpose.
             - No imports, network, filesystem, timers or fetch: only `tools`. JavaScript runs in a restricted interpreter with \(computeSeconds) seconds of compute; waiting on a tool does not count against that.
@@ -555,7 +557,7 @@ enum AgentHarnessTools {
             return "  tools.\(namespace): \(count) tool\(count == 1 ? "" : "s")"
         }.joined(separator: "\n")
         return summaries
-            + "\n  (catalog shortened to fit the prompt budget. The declared tools are also listed with their full signature elsewhere in this request; for a tool that is not, call agent__tool_search outside a script to load its signature, then write the script.)"
+            + "\n  (catalog shortened to fit the prompt budget. The declared tools are also listed with their full signature elsewhere in this request; for any other tool here, `search(\"plain words\")` in the script returns its path and signature, and every one of them is still callable as `tools.<namespace>.<name>(…)`.)"
     }
 
     /// `path, start_line?, end_line?` from a JSON Schema's `properties` and
@@ -568,6 +570,18 @@ enum AgentHarnessTools {
         return properties.keys.sorted().map { key in
             required.contains(key) ? key : key + "?"
         }.joined(separator: ", ")
+    }
+
+    /// The first sentence of a description, for one-line listings. Pure, and
+    /// shared by the `tool_search` result and the script's `search(...)` hits
+    /// so the two agree about what a tool says about itself.
+    static func shortDescription(_ text: String, limit: Int = 160) -> String {
+        guard !text.isEmpty else { return "" }
+        let first = text
+            .components(separatedBy: ". ")
+            .first
+            .map { $0.isEmpty ? "" : $0 + "." } ?? ""
+        return first.count > limit ? String(first.prefix(limit)) + "…" : first
     }
 
     /// Tools a `code__execute` script may call: everything offered, minus the
@@ -664,10 +678,7 @@ enum AgentHarnessTools {
         }
         var lines = ["Loaded \(loaded.count) tool\(loaded.count == 1 ? "" : "s") — they are callable directly now, and stay available for the rest of the conversation:"]
         for tool in loaded {
-            let firstSentence = tool.description
-                .components(separatedBy: ". ")
-                .first.map { $0.isEmpty ? "" : $0 + "." } ?? ""
-            lines.append("- \(tool.qualifiedName)(\(argumentSummary(tool.inputSchema))) — \(firstSentence)")
+            lines.append("- \(tool.qualifiedName)(\(argumentSummary(tool.inputSchema))) — \(shortDescription(tool.description))")
         }
         return lines.joined(separator: "\n")
     }

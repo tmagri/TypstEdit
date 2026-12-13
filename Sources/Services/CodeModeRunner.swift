@@ -10,11 +10,15 @@ import JavaScriptCore
 /// results in code, and returns only the answer — one round, one small result.
 ///
 /// What it is *not*: a general-purpose runtime. The interpreter is a bare
-/// `JSContext`: no `fetch`, no file access, no timers, no imports. The only way
-/// out is `tools.<namespace>.<tool>(…)`, and every one of those goes through
+/// `JSContext`: no `fetch`, no file access, no timers, no imports. The way out
+/// is `tools.<namespace>.<tool>(…)`, and every one of those goes through
 /// the agent's own `executeTool`, so the approval card, the saved permission
 /// rules, the safety monitor, Plan mode and the transcript
-/// rows all still apply. Code mode adds a way to *compose* calls; it adds no
+/// rows all still apply. Two pure catalog helpers read the list the script
+/// was handed — `tools.parse(text)` decodes a result that answers in JSON,
+/// and `search("plain words")` ranks the tools by name and description when
+/// the catalog in the prompt degraded to namespace summaries. Code mode adds
+/// a way to *compose* calls; it adds no
 /// authority. A script cannot do anything the model could not do in six
 /// separate turns.
 ///
@@ -111,6 +115,72 @@ final class CodeModeRunner {
         var namespace: String
         var name: String
         var qualifiedName: String
+        /// `name(args)` on one line, for `search(...)` results.
+        var signature: String = ""
+        /// The first sentence of the tool's description, for `search(...)`
+        /// results. Empty for tools that have nothing to say.
+        var description: String = ""
+
+        /// What this tool is called from a script: `file.find`.
+        var scriptName: String { "\(namespace).\(name)" }
+    }
+
+    /// One `search(...)` result, as a script reads it.
+    struct SearchHit: Equatable {
+        /// The callable path: `namespace.name`.
+        var path: String
+        /// `name(args)`, so a hit is callable without a second lookup.
+        var signature: String
+        /// The tool's first sentence, so a hit can be judged without another lookup.
+        var description: String
+
+        var dictionary: [String: String] {
+            ["path": path, "signature": signature, "description": description]
+        }
+    }
+
+    /// Ranks the exposed tools against a plain-words query — the search half
+    /// of "search and execute".
+    ///
+    /// Pure on purpose: a search must never start a server, raise a card, or
+    /// touch the disk, so the query is answered from the catalog the script
+    /// was already handed. The scoring mirrors
+    /// `AgentHarnessTools.toolSearchMatches` (a term in the name counts
+    /// triple, a term in the description once) so the direct tool's ranking
+    /// and the script's agree about what a query means.
+    ///
+    /// This is the way through when the catalog degrades to namespace
+    /// summaries — which is the normal case once MCP server tools join it —
+    /// and when a tool is in the deferred lazy-MCP pool, which is never
+    /// declared at all.
+    nonisolated static func searchTools(
+        _ query: String,
+        in tools: [ExposedTool],
+        limit: Int = 10
+    ) -> [SearchHit] {
+        let terms = query.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        guard !terms.isEmpty, limit > 0 else { return [] }
+        let ranked = tools.map { tool -> (tool: ExposedTool, score: Int) in
+            let name = tool.scriptName.lowercased()
+            let description = tool.description.lowercased()
+            var score = 0
+            for term in terms {
+                if name.contains(term) { score += 3 }
+                if description.contains(term) { score += 1 }
+            }
+            return (tool, score)
+        }
+        return ranked
+            .filter { $0.score > 0 }
+            .sorted {
+                $0.score != $1.score ? $0.score > $1.score : $0.tool.scriptName < $1.tool.scriptName
+            }
+            .prefix(limit)
+            .map {
+                SearchHit(path: $0.tool.scriptName, signature: $0.tool.signature, description: $0.tool.description)
+            }
     }
 
     // MARK: - State
@@ -416,6 +486,70 @@ final class CodeModeRunner {
     }
 }
 
+// MARK: - Nested-call ordering
+
+/// One nested call at a time per key, for the MCP calls a `code__execute`
+/// script makes to one server.
+///
+/// A script's `Promise.all` fans every call out at once, and the transport
+/// carries them concurrently — MCP's JSON-RPC ids multiplex one session —
+/// which is the speed the runtime exists for, and safe for reads. Two calls
+/// that *write* to the same server, though, have nothing ordering them but
+/// the server itself, and "the last one wins" is a bad way to find out. The
+/// direct parallel batch never had the problem: a call joins it only when
+/// the server's operator opted in and the tool is annotated read-only (see
+/// `AIChatManager.mcpMayRunConcurrently`). A script's nested calls bypass
+/// that batch, so the caller applies the same rule with this gate: a call
+/// the batch would have taken runs free, every other call on one server
+/// takes a turn.
+///
+/// Waiting is suspension, never blocking: a queued call parks its task, and
+/// the main actor — the window, the transcript rows — keeps working. Gates
+/// live for one script run (the holder is created per `run`), and a call
+/// queued when the run is stopped still takes its turn, the same way an
+/// in-flight call is drained at the end of a run: from the runner's point of
+/// view it was already handed to the dispatcher.
+@MainActor
+final class NestedCallGates {
+
+    /// FIFO for one key. Waiting is a parked continuation, so the main actor
+    /// is handed back while a call holds the gate.
+    actor Gate {
+        private var busy = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        /// Takes the turn, suspending until every earlier call for this key
+        /// has released it.
+        func acquire() async {
+            if !busy {
+                busy = true
+                return
+            }
+            await withCheckedContinuation { waiters.append($0) }
+        }
+
+        /// Hands the turn to the oldest waiter, or retires it.
+        func release() {
+            if waiters.isEmpty {
+                busy = false
+            } else {
+                waiters.removeFirst().resume()
+            }
+        }
+    }
+
+    private var gates: [String: Gate] = [:]
+
+    /// The gate for one key — a server namespace. A global and a project
+    /// server that share a name share a gate: over-conservative, and safe.
+    func gate(for key: String) -> Gate {
+        if let gate = gates[key] { return gate }
+        let gate = Gate()
+        gates[key] = gate
+        return gate
+    }
+}
+
 // MARK: - Watchdog
 
 /// JavaScriptCore's execution-time limit is private SPI, so it is loaded by
@@ -587,6 +721,20 @@ final class Bridge: @unchecked Sendable {
         }
         root.setObject(parse, forKeyedSubscript: "parse" as NSString)
         context.setObject(root, forKeyedSubscript: "tools" as NSString)
+
+        // `search("plain words")` — the other way to find a tool. The catalog
+        // in the prompt caps itself, and once MCP server tools join it the
+        // degraded form is one summary line per namespace; a deferred lazy
+        // MCP tool is not declared at all. Both are still callable by name,
+        // so the way in is to look the name up here. Pure and synchronous:
+        // ranking the catalog the script was handed touches no server, raises
+        // no card and reads no disk, which is why it is a global rather than
+        // a tool call with a promise.
+        let search: @convention(block) (JSValue) -> JSValue = { query in
+            let hits = CodeModeRunner.searchTools(query.toString() ?? "", in: tools)
+            return JSValue(object: hits.map(\.dictionary), in: context)!
+        }
+        context.setObject(search, forKeyedSubscript: "search" as NSString)
     }
 
     /// Records one call and hands the script a promise for its result.

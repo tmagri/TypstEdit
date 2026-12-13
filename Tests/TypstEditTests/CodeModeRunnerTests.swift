@@ -329,11 +329,13 @@ final class CodeModePlanBoundaryTests: XCTestCase {
         XCTAssertTrue(description.contains("tools.gitlab: merge_requests(project)"), description)
         XCTAssertTrue(description.contains("tools.project: read_file(path)"), description)
         // The shortened-catalog message must not promise that a deferred
-        // tool's signature is declared elsewhere — it is not.
+        // tool's signature is declared elsewhere — it is not. `search(...)` is
+        // the way in: a hit carries the path and signature, so the script can
+        // call the tool it only saw as a namespace summary.
         let many = (1...120).map { MCPTool(serverName: "srv\($0 % 3)", name: "tool_\($0)", description: "d", inputSchema: ["type": "object"]) }
         let listing = AgentHarnessTools.catalogListing(many, budget: 200)
         XCTAssertFalse(listing.contains("also declared to you with its full signature"), listing)
-        XCTAssertTrue(listing.contains("agent__tool_search"), listing)
+        XCTAssertTrue(listing.contains("search("), listing)
     }
 
     /// The description tells the model what every result is: a text string,

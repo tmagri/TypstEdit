@@ -103,7 +103,16 @@ per-conversation files.
     deferred tools must be in the `code__execute` catalog and in the callable
     set (`runCodeMode`), or they are unreachable from a script while the
     prompt says a script can call them. Every nested result is a text string;
-    `tools.parse(text)` decodes the JSON ones.
+    `tools.parse(text)` decodes the JSON ones. `search("plain words")` ranks
+    that same catalog inside the script — pure, no server, no card — and each
+    hit carries the path, the signature and the first description line, which
+    is how a script names a deferred tool when the prompt's catalog degraded
+    to one summary line per namespace. **And one rule orders the fan-out:**
+    a script's `Promise.all` overlaps MCP calls, but a call that would not
+    join the direct parallel batch (`mcpMayRunConcurrently` — the server
+    opted in *and* the tool annotated read-only) takes a per-server turn
+    (`NestedCallGates`), so two writes to one server can never interleave
+    inside a script while reads keep fanning out.
 14. **A research subagent is forced to write before it circles.**
     `SubagentProgressGuard` counts tool rounds in which nothing was written
     down (`agent__think` is the only progress call it counts). At the soft

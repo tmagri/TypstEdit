@@ -4663,10 +4663,18 @@ final class AIChatManager: ObservableObject {
             CodeModeRunner.ExposedTool(
                 namespace: tool.serverName,
                 name: String(tool.qualifiedName.dropFirst(tool.serverName.count + 2)),
-                qualifiedName: tool.qualifiedName
+                qualifiedName: tool.qualifiedName,
+                // The signature and the first sentence, so `search(...)`
+                // results are callable and judgeable without a second lookup.
+                signature: "\(tool.name)(\(AgentHarnessTools.argumentSummary(tool.inputSchema)))",
+                description: AgentHarnessTools.shortDescription(tool.description)
             )
         }
         let allowed = Set(callable.map { $0.qualifiedName })
+        // The server namespaces this round's offer came from, and the gates
+        // that order the script's calls to them (see `NestedCallGates`).
+        let scriptServerNames = Set(enabledMCPServers.map(\.config.name))
+        let gates = NestedCallGates()
 
         let runner = CodeModeRunner()
         // The script's synchronous parts run on the main actor (nested calls
@@ -4686,6 +4694,23 @@ final class AIChatManager: ObservableObject {
             // trusted.
             guard allowed.contains(qualifiedName) else {
                 return "Error: '\(qualifiedName)' is not available in code mode."
+            }
+            // The ordering half of the fan-out. A call whose server opted in
+            // to overlapping and whose tool is annotated read-only runs free
+            // — that overlap is the fan-out's whole gain. Every other server
+            // call takes a per-server turn, so two writes to one server can
+            // never interleave inside a script: the same rule the direct
+            // parallel batch applies (`mcpMayRunConcurrently`), now applied
+            // to the script's own round. Non-server calls (project tools,
+            // skills) never overlap a card in the first place — request
+            // approval blocks the actor — so they need no gate.
+            let serverName = qualifiedName.components(separatedBy: "__").first ?? ""
+            if scriptServerNames.contains(serverName), !mcpMayRunConcurrently(qualifiedName) {
+                let gate = gates.gate(for: serverName)
+                await gate.acquire()
+                let output = await self.executeTool(qualifiedName: qualifiedName, argumentsJSON: argumentsJSON)
+                await gate.release()
+                return output
             }
             return await self.executeTool(qualifiedName: qualifiedName, argumentsJSON: argumentsJSON)
         }
