@@ -929,7 +929,7 @@ struct ContentView: View {
                 } else if editorController.viewMode == .previewOnly {
                     pdfBox.padding(.leading, 12)
                 } else {
-                    ResizableSplitView(initialWidth: 500, isVertical: editorController.isVerticalSplit) {
+                    ResizableSplitView(isVertical: editorController.isVerticalSplit) {
                         editorBox.padding(.leading, 12)
                     } right: {
                         pdfBox
@@ -943,7 +943,7 @@ struct ContentView: View {
                 } else if editorController.viewMode == .previewOnly {
                     pythonTerminalBox.padding(.leading, 12)
                 } else {
-                    ResizableSplitView(initialWidth: 500, isVertical: editorController.isVerticalSplit) {
+                    ResizableSplitView(isVertical: editorController.isVerticalSplit) {
                         editorBox.padding(.leading, 12)
                     } right: {
                         pythonTerminalBox
@@ -2569,6 +2569,10 @@ struct ContentView: View {
         case "viewBothPanels": withAnimation { editorController.viewMode = .both }
         case "splitVertical": withAnimation { editorController.isVerticalSplit = true }
         case "splitHorizontal": withAnimation { editorController.isVerticalSplit = false }
+        case "resetSplitLayout":
+            if let hostingWindow {
+                NotificationCenter.default.post(name: .resetSplitLayout, object: hostingWindow)
+            }
 
         case "toggleScopedBlock": editorController.toggleScopedBlock()
         case "openBlockEditor": editorController.openBlockEditor()

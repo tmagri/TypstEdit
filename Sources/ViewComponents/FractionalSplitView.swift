@@ -11,6 +11,11 @@ import AppKit
 /// editor/preview split), positions the divider at the requested width when the
 /// leading pane appears, then leaves the user's drags in control.
 ///
+/// The width is remembered per display (see `SplitLayoutManager`): every
+/// time the leading pane appears — the first time, or after being toggled
+/// back on — it is restored to whatever this screen's window last had it at,
+/// not reset to `initialLeftWidth`.
+///
 /// Note: this deliberately does NOT use `NSSplitViewController` — when embedded
 /// through `NSViewControllerRepresentable` the controller never installs its
 /// items' views into the split view, leaving both panes blank.
@@ -35,12 +40,14 @@ struct FractionalSplitView<Left: View, Right: View>: NSViewRepresentable {
         self.right = right()
     }
 
-    func makeNSView(context: Context) -> FractionalCustomSplitView {
-        let splitView = FractionalCustomSplitView()
+    func makeNSView(context: Context) -> PositionableSplitView {
+        let splitView = PositionableSplitView()
         splitView.isVertical = true
         splitView.dividerStyle = .thin
         splitView.delegate = context.coordinator
         context.coordinator.minimumLeftWidth = minimumLeftWidth
+        context.coordinator.defaultLeftWidth = initialLeftWidth
+        context.coordinator.splitView = splitView
 
         let leftHost = NSHostingController(rootView: left)
         let rightHost = NSHostingController(rootView: right)
@@ -82,19 +89,20 @@ struct FractionalSplitView<Left: View, Right: View>: NSViewRepresentable {
         splitView.addArrangedSubview(rightContainer)
         splitView.setHoldingPriority(.defaultLow, forSubviewAt: 0)
         if showLeft {
-            context.coordinator.showLeft(splitView, position: initialLeftWidth)
+            context.coordinator.showLeft(splitView)
         }
         return splitView
     }
 
-    func updateNSView(_ splitView: FractionalCustomSplitView, context: Context) {
+    func updateNSView(_ splitView: PositionableSplitView, context: Context) {
         context.coordinator.leftHost?.rootView = left
         context.coordinator.rightHost?.rootView = right
         context.coordinator.minimumLeftWidth = minimumLeftWidth
+        context.coordinator.defaultLeftWidth = initialLeftWidth
 
         let isShowing = context.coordinator.leftContainer?.superview === splitView
         if showLeft && !isShowing {
-            context.coordinator.showLeft(splitView, position: initialLeftWidth)
+            context.coordinator.showLeft(splitView)
         } else if !showLeft && isShowing {
             context.coordinator.hideLeft(splitView)
         }
@@ -108,18 +116,38 @@ struct FractionalSplitView<Left: View, Right: View>: NSViewRepresentable {
         var leftContainer: NSView?
         var rightContainer: NSView?
         var minimumLeftWidth: CGFloat = 150
+        var defaultLeftWidth: CGFloat = 252
+        weak var splitView: NSSplitView?
+        private var persistWorkItem: DispatchWorkItem?
 
-        /// Insert the leading pane at the head and (re)apply its default width
-        /// on the next layout pass.
+        override init() {
+            super.init()
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(handleResetSplitLayout(_:)),
+                name: .resetSplitLayout, object: nil
+            )
+        }
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
+        }
+
+        /// Insert the leading pane at the head and apply its saved (or
+        /// default) width on the next layout pass. The width is resolved
+        /// lazily, once the split view actually has a window and a screen —
+        /// both are still nil while this runs inside `makeNSView`.
         @MainActor
-        func showLeft(_ splitView: NSSplitView, position: CGFloat) {
+        func showLeft(_ splitView: NSSplitView) {
             guard let leftContainer else { return }
             splitView.insertArrangedSubview(leftContainer, at: 0)
             splitView.setHoldingPriority(.defaultHigh, forSubviewAt: 0)
             if let rightContainer, let rightIndex = splitView.subviews.firstIndex(of: rightContainer) {
                 splitView.setHoldingPriority(.defaultLow, forSubviewAt: rightIndex)
             }
-            (splitView as? FractionalCustomSplitView)?.pendingDividerPosition = position
+            let defaultLeftWidth = self.defaultLeftWidth
+            (splitView as? PositionableSplitView)?.pendingDividerPosition = { splitView in
+                SplitLayoutManager.shared.sidebarWidth(for: splitView.window?.screen, default: defaultLeftWidth)
+            }
         }
 
         @MainActor
@@ -134,35 +162,37 @@ struct FractionalSplitView<Left: View, Right: View>: NSViewRepresentable {
             }
             return max(proposedMinimumPosition, minimumLeftWidth)
         }
-    }
-}
 
-/// `CustomSplitView` that positions its first divider at a fixed width the next
-/// time it lays out with a non-empty size (i.e. right after the leading pane
-/// appears), then leaves the user in control.
-final class FractionalCustomSplitView: CustomSplitView {
-    var pendingDividerPosition: CGFloat?
+        // Saves the sidebar's width as the user drags it, debounced so a
+        // drag doesn't write on every pixel of movement.
+        func splitViewDidResizeSubviews(_ notification: Notification) {
+            guard let splitView = notification.object as? NSSplitView,
+                  let leftContainer, leftContainer.superview === splitView,
+                  splitView.subviews.count >= 2 else { return }
+            let width = leftContainer.frame.width
+            guard width > 1 else { return }
+            let screen = splitView.window?.screen
 
-    override func resizeSubviews(withOldSize oldSize: NSSize) {
-        super.resizeSubviews(withOldSize: oldSize)
-        guard let position = pendingDividerPosition, bounds.width > 0, subviews.count >= 2 else { return }
-        pendingDividerPosition = nil
-        applyDividerPosition(position)
-    }
+            persistWorkItem?.cancel()
+            let item = DispatchWorkItem {
+                SplitLayoutManager.shared.setSidebarWidth(width, for: screen)
+            }
+            persistWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: item)
+        }
 
-    /// `setPosition(ofDividerAt:)` must not run inside a resize pass: the
-    /// in-flight layout reverts it, the panes fall back to an even split, and
-    /// the leading pane's holding priority then keeps that wrong width (seen
-    /// as the sidebar snapping to half the window when a welcome-screen
-    /// window stretched while this position was still pending). Applying it
-    /// on the next run-loop tick lands after the pass has finished, and the
-    /// holding priority keeps the width from there on.
-    private func applyDividerPosition(_ position: CGFloat) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.pendingDividerPosition == nil,
-                  self.bounds.width > 0, self.subviews.count >= 2 else { return }
-            // Never starve the content pane if the window is very narrow.
-            self.setPosition(min(position, self.bounds.width - 100), ofDividerAt: 0)
+        // "Reset View": the sidebar is already on screen with a known width,
+        // so (unlike `showLeft`, which must defer until a screen exists) the
+        // default can be applied immediately.
+        @objc private func handleResetSplitLayout(_ notification: Notification) {
+            guard let targetWindow = notification.object as? NSWindow,
+                  let splitView, splitView.window === targetWindow,
+                  leftContainer?.superview === splitView else { return }
+            persistWorkItem?.cancel()
+            let screen = splitView.window?.screen
+            SplitLayoutManager.shared.resetSidebarWidth(for: screen)
+            let width = SplitLayoutManager.shared.sidebarWidth(for: screen, default: defaultLeftWidth)
+            splitView.setPosition(width, ofDividerAt: 0)
         }
     }
 }

@@ -607,6 +607,11 @@ struct AppMenuCommands: Commands {
             Button("Show Both Panels") {
                 NotificationCenter.default.post(name: .menuCommand, object: "viewBothPanels")
             }
+
+            Button("Reset View") {
+                NotificationCenter.default.post(name: .menuCommand, object: "resetSplitLayout")
+            }
+            .help("Puts the sidebar width and the editor/preview split on this screen back to their defaults.")
             
             
             Divider()

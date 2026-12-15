@@ -1319,6 +1319,10 @@ extension Notification.Name {
     /// A duplicate window let go of the shared controller: the real window
     /// re-attaches its compiler. `object` is `["target": EditorController]`.
     static let reclaimPreviewCompiler = Notification.Name("reclaimPreviewCompiler")
+    /// "Reset View" was chosen: the sidebar width and editor/preview split
+    /// for the targeted window's screen go back to their defaults.
+    /// `object` is the target `NSWindow`.
+    static let resetSplitLayout = Notification.Name("resetSplitLayout")
 }
 
 /// Holds the SwiftUI `openWindow` action so AppKit-level entry points (a
