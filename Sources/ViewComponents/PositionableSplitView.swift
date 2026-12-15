@@ -1,9 +1,9 @@
 import AppKit
 
 /// `CustomSplitView` that positions its single divider at a position
-/// supplied by a resolver the next time it lays out with a non-empty size —
-/// i.e. right after it (or a hidden pane) appears — then leaves the user's
-/// drags fully in control from there.
+/// supplied by a resolver, once, as soon as it has a non-empty size and a
+/// window on a screen — i.e. right after it (or a hidden pane) appears —
+/// then leaves the user's drags fully in control.
 ///
 /// SwiftUI's built-in `HSplitView` re-derives pane sizes from min/ideal/max
 /// frames on every layout, so a user-resized split never sticks. Both the
@@ -12,25 +12,32 @@ import AppKit
 /// one-shot positioning logic so a saved layout (see `SplitLayoutManager`)
 /// is restored once, not fought over on every subsequent resize.
 ///
+/// The resolver runs lazily, at apply time, not when the position is
+/// scheduled: `makeNSView`/`updateNSView` and the first layout passes can
+/// all run before the window is placed on a screen, and the saved layout is
+/// per display — resolving too early reads no saved value at all and applies
+/// the default. If the window still has no screen after a short wait, the
+/// resolver's default is applied instead.
+///
 /// Note: this deliberately does NOT use `NSSplitViewController` — when
 /// embedded through `NSViewControllerRepresentable` the controller never
 /// installs its items' views into the split view, leaving every pane blank.
 class PositionableSplitView: CustomSplitView {
     /// Resolves to the divider position (in points, from the split view's
     /// leading/top edge) to apply next. Takes the split view itself so the
-    /// resolver can read `window?.screen`, which is `nil` while
+    /// resolver can read `window?.screen`, which is nil while
     /// `makeNSView`/`updateNSView` are still running.
     var pendingDividerPosition: ((NSSplitView) -> CGFloat)?
 
     override func resizeSubviews(withOldSize oldSize: NSSize) {
         super.resizeSubviews(withOldSize: oldSize)
-        guard let resolve = pendingDividerPosition, subviews.count >= 2 else { return }
-        let length = isVertical ? bounds.width : bounds.height
-        guard length > 0 else { return }
-        pendingDividerPosition = nil
-        applyDividerPosition(resolve(self))
+        schedulePendingDivider()
     }
 
+    /// Starts the attempt to apply `pendingDividerPosition` on the next
+    /// run-loop tick. Safe to call repeatedly and from anywhere: it only
+    /// dispatches while a position is actually pending.
+    ///
     /// `setPosition(ofDividerAt:)` must not run inside a resize pass: the
     /// in-flight layout reverts it, the panes fall back to an even split,
     /// and a pane's holding priority then keeps that wrong size (seen as a
@@ -38,13 +45,32 @@ class PositionableSplitView: CustomSplitView {
     /// stretched while this position was still pending). Applying it on the
     /// next run-loop tick lands after the pass has finished, and holding
     /// priority keeps the position from there on.
-    private func applyDividerPosition(_ position: CGFloat) {
+    func schedulePendingDivider() {
+        guard pendingDividerPosition != nil, subviews.count >= 2 else { return }
+        let length = isVertical ? bounds.width : bounds.height
+        guard length > 0 else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.pendingDividerPosition == nil, self.subviews.count >= 2 else { return }
-            let length = self.isVertical ? self.bounds.width : self.bounds.height
-            guard length > 0 else { return }
-            // Never starve the other pane if the window is very small.
-            self.setPosition(min(max(position, 0), length - 100), ofDividerAt: 0)
+            self?.applyPendingDivider()
         }
+    }
+
+    private func applyPendingDivider(attempt: Int = 0) {
+        guard pendingDividerPosition != nil, subviews.count >= 2 else { return }
+        let length = isVertical ? bounds.width : bounds.height
+        guard length > 0 else { return }
+        // The window may not sit on a screen yet — a cold launch, a window
+        // still being placed. The saved layout is per display, so resolving
+        // now could read the wrong display's layout, or none at all. Wait a
+        // moment (bounded); after that the resolver applies its default.
+        if window?.screen == nil, attempt < 20 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                self?.applyPendingDivider(attempt: attempt + 1)
+            }
+            return
+        }
+        guard let resolve = pendingDividerPosition else { return }
+        pendingDividerPosition = nil
+        // Never starve the other pane if the window is very small.
+        setPosition(min(max(resolve(self), 0), length - 100), ofDividerAt: 0)
     }
 }

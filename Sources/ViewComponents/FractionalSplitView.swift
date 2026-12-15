@@ -95,8 +95,8 @@ struct FractionalSplitView<Left: View, Right: View>: NSViewRepresentable {
     }
 
     func updateNSView(_ splitView: PositionableSplitView, context: Context) {
-        context.coordinator.leftHost?.rootView = left
-        context.coordinator.rightHost?.rootView = right
+        (context.coordinator.leftHost as? NSHostingController<Left>)?.rootView = left
+        (context.coordinator.rightHost as? NSHostingController<Right>)?.rootView = right
         context.coordinator.minimumLeftWidth = minimumLeftWidth
         context.coordinator.defaultLeftWidth = initialLeftWidth
 
@@ -108,91 +108,122 @@ struct FractionalSplitView<Left: View, Right: View>: NSViewRepresentable {
         }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> FractionalSplitCoordinator { FractionalSplitCoordinator() }
+}
 
-    final class Coordinator: NSObject, NSSplitViewDelegate {
-        var leftHost: NSHostingController<Left>?
-        var rightHost: NSHostingController<Right>?
-        var leftContainer: NSView?
-        var rightContainer: NSView?
-        var minimumLeftWidth: CGFloat = 150
-        var defaultLeftWidth: CGFloat = 252
-        weak var splitView: NSSplitView?
-        private var persistWorkItem: DispatchWorkItem?
+/// The `FractionalSplitView` delegate. Top-level and NOT generic so it can
+/// be referenced directly (SplitLayoutTests drives the drag/save paths
+/// through it) and keeps an ordinary Objective-C delegate surface. The
+/// hosted panes are stored as plain `NSViewController`s so the class needs
+/// no generic parameters; the representable casts them back to update
+/// content.
+final class FractionalSplitCoordinator: NSObject, NSSplitViewDelegate {
+    var leftHost: NSViewController?
+    var rightHost: NSViewController?
+    var leftContainer: NSView?
+    var rightContainer: NSView?
+    var minimumLeftWidth: CGFloat = 150
+    var defaultLeftWidth: CGFloat = 252
+    weak var splitView: NSSplitView?
+    private var persistWorkItem: DispatchWorkItem?
+    /// True while the user is dragging the divider. Saving is gated on
+    /// this: `splitViewDidResizeSubviews` also fires for the initial auto
+    /// layout, the restore's own `setPosition`, and window resizes — none
+    /// of which are the user's choice about the sidebar, and any of which
+    /// would clobber the saved width. Internal (not private) so
+    /// SplitLayoutTests can set it; the app itself only ever sets it from
+    /// `splitView(_:constrainMinCoordinate:ofSubviewAt:)` below, which
+    /// AppKit consults at the start of a real divider drag.
+    var isUserDraggingDivider = false
 
-        override init() {
-            super.init()
-            NotificationCenter.default.addObserver(
-                self, selector: #selector(handleResetSplitLayout(_:)),
-                name: .resetSplitLayout, object: nil
-            )
+    override init() {
+        super.init()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleResetSplitLayout(_:)),
+            name: .resetSplitLayout, object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    /// Insert the leading pane at the head and apply its saved (or default)
+    /// width. The width is resolved lazily, once the split view actually
+    /// has a window on a screen — both are still nil while this runs
+    /// inside `makeNSView`.
+    @MainActor
+    func showLeft(_ splitView: NSSplitView) {
+        guard let leftContainer else { return }
+        splitView.insertArrangedSubview(leftContainer, at: 0)
+        splitView.setHoldingPriority(.defaultHigh, forSubviewAt: 0)
+        if let rightContainer, let rightIndex = splitView.subviews.firstIndex(of: rightContainer) {
+            splitView.setHoldingPriority(.defaultLow, forSubviewAt: rightIndex)
         }
-
-        deinit {
-            NotificationCenter.default.removeObserver(self)
+        guard let positionable = splitView as? PositionableSplitView else { return }
+        let defaultLeftWidth = self.defaultLeftWidth
+        positionable.pendingDividerPosition = { splitView in
+            SplitLayoutManager.shared.sidebarWidth(for: splitView.window?.screen, default: defaultLeftWidth)
         }
+        // The toggle-on path can run without the split view's bounds ever
+        // changing afterwards, so don't rely on a resize pass.
+        positionable.schedulePendingDivider()
+    }
 
-        /// Insert the leading pane at the head and apply its saved (or
-        /// default) width on the next layout pass. The width is resolved
-        /// lazily, once the split view actually has a window and a screen —
-        /// both are still nil while this runs inside `makeNSView`.
-        @MainActor
-        func showLeft(_ splitView: NSSplitView) {
-            guard let leftContainer else { return }
-            splitView.insertArrangedSubview(leftContainer, at: 0)
-            splitView.setHoldingPriority(.defaultHigh, forSubviewAt: 0)
-            if let rightContainer, let rightIndex = splitView.subviews.firstIndex(of: rightContainer) {
-                splitView.setHoldingPriority(.defaultLow, forSubviewAt: rightIndex)
-            }
-            let defaultLeftWidth = self.defaultLeftWidth
-            (splitView as? PositionableSplitView)?.pendingDividerPosition = { splitView in
-                SplitLayoutManager.shared.sidebarWidth(for: splitView.window?.screen, default: defaultLeftWidth)
-            }
+    @MainActor
+    func hideLeft(_ splitView: NSSplitView) {
+        leftContainer?.removeFromSuperview()
+    }
+
+    // AppKit consults this at the start of a divider drag (and may again
+    // during it). With the mouse button held down, that can only be the
+    // user: programmatic `setPosition` is also routed through the
+    // constraint callbacks, but never while a button is held.
+    func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        if NSEvent.pressedMouseButtons & 1 != 0 { isUserDraggingDivider = true }
+        guard dividerIndex == 0, leftContainer?.superview === splitView else {
+            return proposedMinimumPosition
         }
+        return max(proposedMinimumPosition, minimumLeftWidth)
+    }
 
-        @MainActor
-        func hideLeft(_ splitView: NSSplitView) {
-            leftContainer?.removeFromSuperview()
-        }
-
-        // Keep the sidebar drag-resizable but never narrower than its minimum.
-        func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-            guard dividerIndex == 0, leftContainer?.superview === splitView else {
-                return proposedMinimumPosition
-            }
-            return max(proposedMinimumPosition, minimumLeftWidth)
-        }
-
-        // Saves the sidebar's width as the user drags it, debounced so a
-        // drag doesn't write on every pixel of movement.
-        func splitViewDidResizeSubviews(_ notification: Notification) {
-            guard let splitView = notification.object as? NSSplitView,
-                  let leftContainer, leftContainer.superview === splitView,
-                  splitView.subviews.count >= 2 else { return }
+    // Saves the sidebar's width as the user drags it, debounced so a
+    // drag doesn't write on every pixel of movement.
+    func splitViewDidResizeSubviews(_ notification: Notification) {
+        // Save while a drag is live; the clear (below) only ends the drag
+        // once the mouse button is up.
+        if isUserDraggingDivider,
+           let splitView = notification.object as? NSSplitView,
+           let leftContainer, leftContainer.superview === splitView,
+           splitView.subviews.count >= 2 {
             let width = leftContainer.frame.width
-            guard width > 1 else { return }
-            let screen = splitView.window?.screen
-
-            persistWorkItem?.cancel()
-            let item = DispatchWorkItem {
-                SplitLayoutManager.shared.setSidebarWidth(width, for: screen)
+            if width > 1 {
+                let screen = splitView.window?.screen
+                persistWorkItem?.cancel()
+                let item = DispatchWorkItem {
+                    SplitLayoutManager.shared.setSidebarWidth(width, for: screen)
+                }
+                persistWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: item)
             }
-            persistWorkItem = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: item)
         }
+        // The mouse button is up, so a drag that began earlier has ended:
+        // from here on, resizes come from something else (the restore
+        // itself, a window resize), not from the user.
+        if NSEvent.pressedMouseButtons & 1 == 0 { isUserDraggingDivider = false }
+    }
 
-        // "Reset View": the sidebar is already on screen with a known width,
-        // so (unlike `showLeft`, which must defer until a screen exists) the
-        // default can be applied immediately.
-        @objc private func handleResetSplitLayout(_ notification: Notification) {
-            guard let targetWindow = notification.object as? NSWindow,
-                  let splitView, splitView.window === targetWindow,
-                  leftContainer?.superview === splitView else { return }
-            persistWorkItem?.cancel()
-            let screen = splitView.window?.screen
-            SplitLayoutManager.shared.resetSidebarWidth(for: screen)
-            let width = SplitLayoutManager.shared.sidebarWidth(for: screen, default: defaultLeftWidth)
-            splitView.setPosition(width, ofDividerAt: 0)
-        }
+    // "Reset View": the sidebar is already on screen with a known width,
+    // so (unlike `showLeft`, which must defer until a screen exists) the
+    // default can be applied immediately.
+    @objc private func handleResetSplitLayout(_ notification: Notification) {
+        guard let targetWindow = notification.object as? NSWindow,
+              let splitView, splitView.window === targetWindow,
+              leftContainer?.superview === splitView else { return }
+        persistWorkItem?.cancel()
+        let screen = splitView.window?.screen
+        SplitLayoutManager.shared.resetSidebarWidth(for: screen)
+        let width = SplitLayoutManager.shared.sidebarWidth(for: screen, default: defaultLeftWidth)
+        splitView.setPosition(width, ofDividerAt: 0)
     }
 }
