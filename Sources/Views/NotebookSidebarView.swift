@@ -146,7 +146,6 @@ struct NotebookSidebarView: View {
             .environment(\.defaultMinListRowHeight, 22)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(themeManager.sidebarBackground.ignoresSafeArea())
         .sheet(item: $imageCleanupTarget) { target in
             ImageCleanupView(root: target.url)
         }

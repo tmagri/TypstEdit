@@ -91,7 +91,7 @@ struct ErrorPanelView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(themeManager.sidebarOverlay.opacity(0.5))
+            .background(themeManager.sidebarHeaderBackground)
             
             // Error List (Inline - limit to first few)
             if isExpanded {

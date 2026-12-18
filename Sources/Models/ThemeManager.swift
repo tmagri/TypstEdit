@@ -46,14 +46,77 @@ class ThemeManager: ObservableObject {
         return nil
     }()
     
+    /// The tab strip's accent roles. Each role gets a deeper variant in light
+    /// mode because the stock system colours are too bright on a pale surface,
+    /// and a brighter one in dark mode so it stays legible on the dark sidebar.
+    enum TabAccent {
+        case orange, indigo, blue, purple, green
+    }
+
+    /// Returns a colour that resolves against the current appearance.
+    private static func adaptive(light: NSColor, dark: NSColor) -> Color {
+        Color(NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+        })
+    }
+
+    private static func rgb(_ hex: UInt32, alpha: CGFloat = 1) -> NSColor {
+        NSColor(
+            srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
+            green: CGFloat((hex >> 8) & 0xFF) / 255,
+            blue: CGFloat(hex & 0xFF) / 255,
+            alpha: alpha
+        )
+    }
+
+    static func tabAccent(_ accent: TabAccent, isDark: Bool) -> NSColor {
+        switch accent {
+        case .orange:
+            return isDark ? rgb(0xFF9F0A) : rgb(0xAC4500)
+        case .indigo:
+            return isDark ? rgb(0x9B99FF) : rgb(0x4338CA)
+        case .blue:
+            return isDark ? rgb(0x66B2FF) : rgb(0x0B5FCC)
+        case .purple:
+            return isDark ? rgb(0xD883FF) : rgb(0x7E22CE)
+        case .green:
+            return isDark ? rgb(0x3DDC68) : rgb(0x187138)
+        }
+    }
+
+    func tabColor(_ accent: TabAccent) -> Color {
+        Color(NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return Self.tabAccent(accent, isDark: isDark)
+        })
+    }
+
+    /// Slightly opaque scrim painted once over the window's material. The
+    /// material still gives the frosted look, but the desktop behind the
+    /// window can no longer wash out sidebar labels and tab accents.
+    var windowTint: Color {
+        Self.adaptive(
+            light: NSColor.white.withAlphaComponent(0.50),
+            dark: NSColor.black.withAlphaComponent(0.20)
+        )
+    }
+
     var mainBackground: Color { .clear }
-    var sidebarBackground: Color { .clear }
+
+    /// The sidebar pane's surface. Layered over `windowTint`, this makes the
+    /// sidebar mostly opaque without flattening the vibrancy entirely.
+    var sidebarBackground: Color {
+        Self.adaptive(
+            light: Self.rgb(0xF2F3F7, alpha: 0.45),
+            dark: NSColor.black.withAlphaComponent(0.22)
+        )
+    }
     
     var editorBackground: Color {
-        Color(NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? 
-            NSColor.black.withAlphaComponent(0.25) : NSColor.white.withAlphaComponent(0.5)
-        })
+        Self.adaptive(
+            light: NSColor.white.withAlphaComponent(0.68),
+            dark: NSColor.black.withAlphaComponent(0.33)
+        )
     }
     
     /// Opaque colour drawn around and between the preview's pages. The 20 pt
@@ -90,11 +153,38 @@ class ThemeManager: ObservableObject {
     var shadowRadius: CGFloat { 10 }
     var contentOverlay: Color { .clear }
     
-    var sidebarOverlay: Color {
-        Color(NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? 
-            NSColor.black : NSColor.white
-        })
+    /// Header strip for sections inside the sidebar (Source Control, Issues).
+    /// More opaque than the sidebar surface so the header reads as its own row.
+    var sidebarHeaderBackground: Color {
+        Self.adaptive(
+            light: NSColor.white.withAlphaComponent(0.55),
+            dark: NSColor.black.withAlphaComponent(0.35)
+        )
+    }
+
+    /// Subtle fill behind icon buttons in the document title bar. Kept light
+    /// enough that the primary-coloured icon stays legible in both themes.
+    var toolbarButtonBackground: Color {
+        Self.adaptive(
+            light: NSColor.black.withAlphaComponent(0.06),
+            dark: NSColor.white.withAlphaComponent(0.14)
+        )
+    }
+
+    /// Fill behind the document name chip and the Share control.
+    var toolbarChipBackground: Color {
+        Self.adaptive(
+            light: NSColor.black.withAlphaComponent(0.09),
+            dark: NSColor.white.withAlphaComponent(0.24)
+        )
+    }
+
+    /// Divider between title-bar action groups.
+    var toolbarSeparator: Color {
+        Self.adaptive(
+            light: NSColor.black.withAlphaComponent(0.18),
+            dark: NSColor.white.withAlphaComponent(0.22)
+        )
     }
     
     var searchPanelBackground: Color {

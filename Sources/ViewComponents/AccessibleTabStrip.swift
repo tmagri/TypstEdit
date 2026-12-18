@@ -51,10 +51,10 @@ private struct TabStripFitKey: PreferenceKey {
 /// sits under whichever one is active, its icon switches to a filled
 /// variant, and its label turns bold.
 ///
-/// Each tab gets its own accent color (see call sites for the specific
-/// palette) chosen to stay distinguishable under the common forms of color
-/// blindness and to hold WCAG-friendly contrast against the dark sidebar
-/// background — color is a bonus cue here, never the only one.
+/// Each tab gets its own accent color (from `ThemeManager.tabColor(_:)`)
+/// chosen to stay distinguishable under the common forms of color blindness
+/// and to hold WCAG-friendly contrast against the sidebar surface in both
+/// light and dark themes — color is a bonus cue here, never the only one.
 ///
 /// Tabs are equal-width, so in a narrow sidebar the labels used to wrap or
 /// squeeze into fragments ("Fil / es", "Notebo / oks"). The strip now
@@ -91,7 +91,7 @@ struct AccessibleTabStrip<Value: Hashable>: View {
         .onPreferenceChange(TabStripFitKey.self) { fit = $0 }
         .overlay(alignment: .bottom) {
             Rectangle()
-                .fill(themeManager.textColor.opacity(0.12))
+                .fill(themeManager.textColor.opacity(0.16))
                 .frame(height: 1)
         }
     }
@@ -104,14 +104,14 @@ struct AccessibleTabStrip<Value: Hashable>: View {
         } label: {
             VStack(spacing: 0) {
                 tabLabel(for: tab, isSelected: isSelected, showsTitle: showsLabels)
-                    .foregroundColor(isSelected ? tab.color : themeManager.textColor.opacity(0.55))
+                    .foregroundColor(isSelected ? tab.color : themeManager.textColor.opacity(0.68))
                     .frame(maxWidth: .infinity)
                     // A fixed row height keeps the strip from jumping when
                     // the labels disappear: icon-only and labelled tabs are
                     // the same height.
                     .frame(height: 20)
                     .padding(.vertical, 4)
-                    .background(isSelected ? tab.color.opacity(0.14) : Color.clear)
+                    .background(isSelected ? tab.color.opacity(0.08) : Color.clear)
 
                 // The "rectangle underneath" — a solid, colour-coded tab
                 // indicator rather than a pill, so each panel reads as an

@@ -213,7 +213,7 @@ struct SourceControlSidebarView: View {
         }
         .padding(.horizontal, 12)
         .frame(height: 34)
-        .background(themeManager.sidebarOverlay.opacity(0.5))
+        .background(themeManager.sidebarHeaderBackground)
     }
 
     private var actionsMenu: some View {

@@ -58,7 +58,6 @@ struct ProjectFindReplaceView: View {
                 resultList
             }
         }
-        .background(themeManager.sidebarBackground)
     }
 
     // MARK: - Header

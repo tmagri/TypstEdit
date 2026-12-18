@@ -124,6 +124,7 @@ struct ContentView: View {
                         VisualEffectView(material: .hudWindow, blendingMode: .withinWindow, state: .active, emphasized: false)
                             .ignoresSafeArea()
                         
+                        themeManager.windowTint.ignoresSafeArea()
                         themeManager.mainBackground.ignoresSafeArea()
                         
                         mainLayout
@@ -869,9 +870,9 @@ struct ContentView: View {
 
     private var sidebarTabs: [AccessibleTab<EditorController.SidebarContent>] {
         let tabs = [
-            AccessibleTab(EditorController.SidebarContent.files, title: "Files", systemImage: "doc.text", selectedSystemImage: "doc.text.fill", color: .blue),
-            AccessibleTab(EditorController.SidebarContent.aiChat, title: "AI Chat", systemImage: "bubble.left.and.text.bubble.right", selectedSystemImage: "bubble.left.and.text.bubble.right.fill", color: .purple),
-            AccessibleTab(EditorController.SidebarContent.calculator, title: "Calculator", systemImage: "function", selectedSystemImage: "function", color: .green),
+            AccessibleTab(EditorController.SidebarContent.files, title: "Files", systemImage: "doc.text", selectedSystemImage: "doc.text.fill", color: themeManager.tabColor(.blue)),
+            AccessibleTab(EditorController.SidebarContent.aiChat, title: "AI Chat", systemImage: "bubble.left.and.text.bubble.right", selectedSystemImage: "bubble.left.and.text.bubble.right.fill", color: themeManager.tabColor(.purple)),
+            AccessibleTab(EditorController.SidebarContent.calculator, title: "Calculator", systemImage: "function", selectedSystemImage: "function", color: themeManager.tabColor(.green)),
         ]
         return tabs.filter { sidebarVisibility.panels.contains($0.value) }
     }
@@ -898,7 +899,7 @@ struct ContentView: View {
                 EmptyView()
             }
         }
-        .background(themeManager.sidebarBackground)
+        .background(themeManager.sidebarBackground.ignoresSafeArea())
         .onAppear {
             editorController.projectRootURL = fileSystem.currentFolder
             reconcileSidebarSelection()
@@ -1449,13 +1450,13 @@ struct ContentView: View {
         HStack(spacing: 8) {
             Button(action: editorController.undo) {
                 Image(systemName: "arrow.uturn.backward").foregroundColor(themeManager.textColor)
-                    .padding(6).background(Color.primary.opacity(0.05)).cornerRadius(8)
+                    .padding(6).background(themeManager.toolbarButtonBackground).cornerRadius(8)
             }
             .help("Undo (Cmd+Z)").buttonStyle(.plain)
 
             Button(action: editorController.redo) {
                 Image(systemName: "arrow.uturn.forward").foregroundColor(themeManager.textColor)
-                    .padding(6).background(Color.primary.opacity(0.05)).cornerRadius(8)
+                    .padding(6).background(themeManager.toolbarButtonBackground).cornerRadius(8)
             }
             .help("Redo (Cmd+Shift+Z)").buttonStyle(.plain)
         }
@@ -1471,22 +1472,22 @@ struct ContentView: View {
             .font(.system(size: 13, weight: .medium, design: .rounded))
             .foregroundColor(themeManager.textColor)
             .padding(.horizontal, 10).padding(.vertical, 4)
-            .background(Color.primary.opacity(0.3)).cornerRadius(8)
+            .background(themeManager.toolbarChipBackground).cornerRadius(8)
     }
 
     private var titleBarActions: some View {
         HStack(spacing: 8) {
             Button(action: { editorController.showFindPanel() }) {
                 Image(systemName: "magnifyingglass").foregroundColor(themeManager.textColor)
-                    .padding(6).background(Color.primary.opacity(0.05)).cornerRadius(8)
+                    .padding(6).background(themeManager.toolbarButtonBackground).cornerRadius(8)
             }
             .help("Search (Cmd+F)").buttonStyle(.plain)
 
-            Rectangle().fill(Color.gray.opacity(0.3)).frame(width: 1, height: 16)
+            Rectangle().fill(themeManager.toolbarSeparator).frame(width: 1, height: 16)
             HStack(spacing: 8) {
                 Button(action: { saveFile() }) {
                     Image(systemName: "square.and.arrow.down").foregroundColor(themeManager.textColor)
-                        .padding(6).background(Color.primary.opacity(0.05)).cornerRadius(8)
+                        .padding(6).background(themeManager.toolbarButtonBackground).cornerRadius(8)
                 }
                 .help("Save (Cmd+S)").keyboardShortcut("s", modifiers: .command).buttonStyle(.plain)
 
@@ -1495,12 +1496,12 @@ struct ContentView: View {
                 if editorController.isTypstFile || editorController.isMarkdownFile {
                     Button(action: { Task { await printPDF() } }) {
                         Image(systemName: "printer").foregroundColor(themeManager.textColor)
-                            .padding(6).background(Color.primary.opacity(0.05)).cornerRadius(8)
+                            .padding(6).background(themeManager.toolbarButtonBackground).cornerRadius(8)
                     }
                     .help("Print").buttonStyle(.plain)
 
                     ShareButton(fileURL: editorController.cleanPDFURL ?? exportedPDFURL ?? currentPDFURL ?? compiler.currentShadowPDFURL).frame(width: 28, height: 28)
-                        .padding(4).background(Color.primary.opacity(0.3)).cornerRadius(8).help("Share")
+                        .padding(4).background(themeManager.toolbarChipBackground).cornerRadius(8).help("Share")
                         .onHover { inside in
                             if inside && editorController.cleanPDFURL == nil {
                                 Task { await editorController.generateCleanPDF(compiler: compiler, fileURL: selectedFile, fallbackPreviewURL: currentPDFURL) }

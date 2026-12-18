@@ -1,6 +1,26 @@
 import SwiftUI
 import AppKit
 
+/// A material that follows the window's appearance. `.hudWindow` is the dark
+/// HUD material regardless of theme, which left the light-theme title bar a
+/// muddy grey with dark controls on top. In light mode, HUD requests fall back
+/// to the light window background material instead.
+private final class AdaptiveVisualEffectView: NSVisualEffectView {
+    var requestedMaterial: NSVisualEffectView.Material = .hudWindow {
+        didSet { applyRequestedMaterial() }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyRequestedMaterial()
+    }
+
+    func applyRequestedMaterial() {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        material = VisualEffectView.resolvedMaterial(requestedMaterial, isDark: isDark)
+    }
+}
+
 struct VisualEffectView: NSViewRepresentable {
     var material: NSVisualEffectView.Material
     var blendingMode: NSVisualEffectView.BlendingMode
@@ -17,9 +37,17 @@ struct VisualEffectView: NSViewRepresentable {
         self.emphasized = emphasized
     }
 
+    static func resolvedMaterial(
+        _ material: NSVisualEffectView.Material,
+        isDark: Bool
+    ) -> NSVisualEffectView.Material {
+        guard material == .hudWindow, !isDark else { return material }
+        return .underWindowBackground
+    }
+
     func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = material
+        let view = AdaptiveVisualEffectView()
+        view.requestedMaterial = material
         view.blendingMode = blendingMode
         view.state = state
         view.isEmphasized = emphasized
@@ -27,7 +55,12 @@ struct VisualEffectView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
+        if let view = nsView as? AdaptiveVisualEffectView {
+            view.requestedMaterial = material
+        } else {
+            let isDark = nsView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            nsView.material = Self.resolvedMaterial(material, isDark: isDark)
+        }
         nsView.blendingMode = blendingMode
         nsView.state = state
         nsView.isEmphasized = emphasized

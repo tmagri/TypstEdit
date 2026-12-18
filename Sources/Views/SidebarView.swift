@@ -625,8 +625,8 @@ struct SidebarView: View {
 
     private var browserTabs: [AccessibleTab<Int>] {
         let tabs = [
-            AccessibleTab(0, title: "Projects", systemImage: "folder", selectedSystemImage: "folder.fill", color: .orange),
-            AccessibleTab(1, title: "Notebooks", systemImage: "book.closed", selectedSystemImage: "book.closed.fill", color: .indigo),
+            AccessibleTab(0, title: "Projects", systemImage: "folder", selectedSystemImage: "folder.fill", color: themeManager.tabColor(.orange)),
+            AccessibleTab(1, title: "Notebooks", systemImage: "book.closed", selectedSystemImage: "book.closed.fill", color: themeManager.tabColor(.indigo)),
         ]
         return tabs.filter { visibility.browserModes.contains($0.value) }
     }
@@ -932,7 +932,6 @@ struct SidebarView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(themeManager.sidebarBackground.ignoresSafeArea())
         }
         .task(id: sourceControlRoot) {
             let root = sourceControlRoot
