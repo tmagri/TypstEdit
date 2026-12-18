@@ -252,7 +252,7 @@ class TypstCompiler: ObservableObject {
             count += Self.keepWithNextPreamble.reduce(0) { $0 + ($1 == "\n" ? 1 : 0) }
         }
         if isDarkMode {
-            count += darkModePreamble.reduce(0) { $0 + ($1 == "\n" ? 1 : 0) }
+            count += Self.darkModePreamble.reduce(0) { $0 + ($1 == "\n" ? 1 : 0) }
         }
         if currentFileExtension == "note" {
             count += Self.notePreamble.reduce(0) { $0 + ($1 == "\n" ? 1 : 0) }
@@ -263,7 +263,13 @@ class TypstCompiler: ObservableObject {
         return count
     }
     
-    private let darkModePreamble = """
+    /// Injected before the document in dark preview mode. The `show` rules at
+    /// the end adapt inherited text colour to explicit surfaces: a light-filled
+    /// callout block keeps its authored background, so its text must become
+    /// dark instead of inheriting the light page text. Nested dark-filled
+    /// surfaces switch back to light text. `it.at(...)` keeps the rules safe
+    /// when an older custom Typst lacks a field (e.g. `box.fill`).
+    nonisolated static let darkModePreamble = """
 // Base page and text colors
 #set page(fill: rgb("#1a1a1a"))
 #set text(fill: rgb("#d1d1d1"))
@@ -289,6 +295,37 @@ class TypstCompiler: ObservableObject {
   radius: 4pt,
   stroke: rgb("#444444")
 )
+
+// Explicit light surfaces in dark mode keep their authored fill; give their
+// inherited text dark ink so callouts, note boxes and coloured table cells
+// stay readable. Nested dark surfaces switch back to light ink.
+#let _typstedit-recolor(it, dark-ink, light-ink) = {
+  let fill = it.at("fill", default: none)
+  if fill != none and fill != auto and type(fill) == color {
+    let lightness = luma(fill).components().at(0)
+    if lightness > 50% {
+      [
+        #set text(fill: dark-ink)
+        #show raw.where(block: false): set text(fill: dark-ink)
+        #show link: set text(fill: rgb("#0969da"))
+        #it
+      ]
+    } else {
+      [
+        #set text(fill: light-ink)
+        #show raw.where(block: false): set text(fill: light-ink)
+        #show link: set text(fill: rgb("#58a6ff"))
+        #it
+      ]
+    }
+  } else {
+    it
+  }
+}
+#show block: it => _typstedit-recolor(it, rgb("#1a1a1a"), rgb("#d1d1d1"))
+#show box: it => _typstedit-recolor(it, rgb("#1a1a1a"), rgb("#d1d1d1"))
+#show table.cell: it => _typstedit-recolor(it, rgb("#1a1a1a"), rgb("#d1d1d1"))
+#show highlight: it => _typstedit-recolor(it, rgb("#1a1a1a"), rgb("#d1d1d1"))
 """ + "\n"
 
     // Helpers every .note file can rely on. Defined first so any user
@@ -872,7 +909,7 @@ class TypstCompiler: ObservableObject {
                 finalSource = await Task.detached {
                     Self.applyDarkModeRewrites(sourceForDarkMode)
                 }.value
-                injectedPreamble += darkModePreamble
+                injectedPreamble += Self.darkModePreamble
             }
             finalSource = injectedPreamble + finalSource
             
