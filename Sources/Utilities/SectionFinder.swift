@@ -102,13 +102,21 @@ enum SectionFinder {
         candidates: [Candidate],
         queryVector: [Float]? = nil,
         vectors: [[Float]?] = [],
+        precomputedSimilarities: [Double?]? = nil,
         meaningWeight: Double = strongMeaningWeight,
         limit: Int
     ) -> [Hit] {
         let queryTerms = terms(query)
-        let similarities: [Double?] = candidates.indices.map { index in
-            guard let queryVector, index < vectors.count, let vector = vectors[index] else { return nil }
-            return cosine(queryVector, vector)
+        let similarities: [Double?]
+        if let precomputedSimilarities {
+            similarities = candidates.indices.map { index in
+                index < precomputedSimilarities.count ? precomputedSimilarities[index] : nil
+            }
+        } else {
+            similarities = candidates.indices.map { index in
+                guard let queryVector, index < vectors.count, let vector = vectors[index] else { return nil }
+                return cosine(queryVector, vector)
+            }
         }
         let known = similarities.compactMap { $0 }.sorted()
         let floor = known.isEmpty ? 0 : known[known.count / 2]

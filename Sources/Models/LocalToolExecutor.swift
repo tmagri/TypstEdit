@@ -481,7 +481,7 @@ final class LocalToolExecutor {
                         "literal": ["type": "boolean", "description": "Match the pattern as plain text instead of a regex. Default false."],
                         "case_sensitive": ["type": "boolean", "description": "Default false — matching ignores case, which is usually what you want for prose and identifiers."],
                         "glob": ["type": "string", "description": "Optional filename filter, e.g. \"*.typ\" or \"chapters/**/*.typ\"."],
-                        "max_results": ["type": "integer", "description": "Maximum matching lines to return (default 100, capped at \(Self.maxGrepResults))."]
+                        "max_results": ["type": "integer", "description": "Maximum matching lines to return (default 40, capped at \(Self.maxGrepResults))."]
                     ],
                     "required": ["pattern"]
                 ]
@@ -976,7 +976,7 @@ final class LocalToolExecutor {
             } catch {
                 throw LocalToolError.invalidArguments("Invalid regular expression: \(error.localizedDescription)")
             }
-            let requestedMax = Self.intValue(arguments["max_results"]) ?? 100
+            let requestedMax = Self.intValue(arguments["max_results"]) ?? 40
             return .projectGrep(
                 root: searchTarget.target,
                 scopeRootPath: root.standardizedFileURL.resolvingSymlinksInPath().path,
@@ -1539,29 +1539,89 @@ final class LocalToolExecutor {
             throw LocalToolError.invalidArguments("query is required — describe the section in plain words.")
         }
         let limit = min(max(Self.intValue(arguments["max_results"]) ?? 8, 1), 20)
-        let files = try await scopeFiles(path: arguments["path"] as? String, extensions: ["typ", "md", "markdown"])
+        let rawPath = (arguments["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scopedPath = (rawPath?.isEmpty == false) ? rawPath : nil
+        let files = try await scopeFiles(path: scopedPath, extensions: ["typ", "md", "markdown"])
 
         let candidates = Array(files.flatMap { SectionFinder.candidates(in: $0.text, path: $0.relative) }
             .prefix(Self.maxSectionCandidates))
 
-        // The query goes first so it is always embedded, even when the
-        // per-call limit leaves some sections for later.
-        let run = await embedWithCache([query] + candidates.map(\.embeddingText), limit: Self.maxSectionsEmbeddedPerCall + 1)
-        let queryVector = run.vectors[query]
-        let hits = SectionFinder.rank(
-            query: query,
-            candidates: candidates,
-            queryVector: queryVector,
-            vectors: candidates.map { run.vectors[$0.embeddingText] },
-            meaningWeight: run.isAppleBuiltIn ? SectionFinder.weakMeaningWeight : SectionFinder.strongMeaningWeight,
-            limit: limit
-        )
-        let method: SectionFinder.Method = queryVector == nil
-            ? .keywordsOnly
-            : (run.isAppleBuiltIn ? .weakMeaning : .meaning(model: run.modelName))
-        let note = run.pending > 0
-            ? "\(run.pending) sections not embedded yet were ranked on keywords only; search again (or pass path) to include them"
-            : nil
+        let hits: [SectionFinder.Hit]
+        let method: SectionFinder.Method
+        let note: String?
+
+        // Prefer the persisted RAG index so repeat/cold calls only embed the
+        // query instead of re-embedding up to 800 sections into memory.
+        if embeddingProviderOverride == nil,
+           let rag = rag,
+           let indexed = await rag.indexedChunkSimilarities(query: query, path: scopedPath) {
+            var chunksByPath: [String: [RAGManager.IndexedChunkSimilarity]] = [:]
+            for chunk in indexed.chunks where !chunk.isStale {
+                chunksByPath[chunk.path, default: []].append(chunk)
+            }
+            var similarities: [Double?] = Array(repeating: nil, count: candidates.count)
+            var uncoveredIndices: [Int] = []
+            for (index, candidate) in candidates.enumerated() {
+                let start = candidate.entry.line
+                let end = candidate.entry.endLine ?? start
+                let overlapping = chunksByPath[candidate.path]?.filter { chunk in
+                    chunk.startLine > 0 && chunk.endLine >= start && chunk.startLine <= end
+                } ?? []
+                if let best = overlapping.map(\.similarity).max() {
+                    similarities[index] = best
+                } else {
+                    uncoveredIndices.append(index)
+                }
+            }
+
+            var pending = 0
+            if !uncoveredIndices.isEmpty {
+                let missingTexts = uncoveredIndices.map { candidates[$0].embeddingText }
+                let run = await embedWithCache([query] + missingTexts, limit: Self.maxSectionsEmbeddedPerCall + 1)
+                if let queryVector = run.vectors[query] {
+                    for index in uncoveredIndices {
+                        if let vector = run.vectors[candidates[index].embeddingText] {
+                            similarities[index] = SectionFinder.cosine(queryVector, vector)
+                        }
+                    }
+                }
+                pending = run.pending
+            }
+
+            hits = SectionFinder.rank(
+                query: query,
+                candidates: candidates,
+                precomputedSimilarities: similarities,
+                meaningWeight: indexed.isAppleBuiltIn ? SectionFinder.weakMeaningWeight : SectionFinder.strongMeaningWeight,
+                limit: limit
+            )
+            let hasAnySimilarity = similarities.contains { $0 != nil }
+            method = !hasAnySimilarity
+                ? .keywordsOnly
+                : (indexed.isAppleBuiltIn ? .weakMeaning : .meaning(model: indexed.modelName))
+            note = pending > 0
+                ? "\(pending) newly changed sections not embedded yet were ranked on keywords only; search again (or pass path) to include them"
+                : nil
+        } else {
+            // The query goes first so it is always embedded, even when the
+            // per-call limit leaves some sections for later.
+            let run = await embedWithCache([query] + candidates.map(\.embeddingText), limit: Self.maxSectionsEmbeddedPerCall + 1)
+            let queryVector = run.vectors[query]
+            hits = SectionFinder.rank(
+                query: query,
+                candidates: candidates,
+                queryVector: queryVector,
+                vectors: candidates.map { run.vectors[$0.embeddingText] },
+                meaningWeight: run.isAppleBuiltIn ? SectionFinder.weakMeaningWeight : SectionFinder.strongMeaningWeight,
+                limit: limit
+            )
+            method = queryVector == nil
+                ? .keywordsOnly
+                : (run.isAppleBuiltIn ? .weakMeaning : .meaning(model: run.modelName))
+            note = run.pending > 0
+                ? "\(run.pending) sections not embedded yet were ranked on keywords only; search again (or pass path) to include them"
+                : nil
+        }
 
         // The results give exact line ranges, so they count like an outline
         // for move_lines.
@@ -2080,7 +2140,7 @@ final class LocalToolExecutor {
         let literal = (arguments["literal"] as? Bool) ?? false
         let caseSensitive = (arguments["case_sensitive"] as? Bool) ?? false
         let glob = arguments["glob"] as? String
-        let requestedMax = Self.intValue(arguments["max_results"]) ?? 100
+        let requestedMax = Self.intValue(arguments["max_results"]) ?? 40
         let maxResults = min(max(requestedMax, 1), Self.maxGrepResults)
 
         let regex: NSRegularExpression

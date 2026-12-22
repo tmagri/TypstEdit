@@ -3144,7 +3144,7 @@ final class AIChatManager: ObservableObject {
     /// puts the relevant ones back for the first turn after the fold — the
     /// turn most likely to say "do section 2 next" and need section 1.
     private func rehydrationBlock(for userText: String) async -> String? {
-        guard settings.chatRecallToolEnabled, let rag = localTools.rag,
+        guard localTools.ragToolEnabled, let rag = localTools.rag,
               let summary = session.messages.last(where: { $0.isSummary && !$0.isCompacted }) else { return nil }
         let query = Self.rehydrationQuery(summary: summary.text, userText: userText)
         guard case .hits(let chunks) = await rag.searchOutcome(query: query, topK: 4),
@@ -3285,7 +3285,10 @@ final class AIChatManager: ObservableObject {
         lines.append("When you need several independent reads, ask for them all in the same reply rather than one per turn: they then run at the same time. Reads that qualify are the project read tools, the file read tools, and skill-file reads. A call that depends on what another returned still has to wait for it.")
 
         if localTools.scope.root != nil {
-            lines.append("Project tools (this conversation's scope only): project__read_file reads a document by path relative to the \(localTools.scope.noun) root — pass outline: true first on a long file to get its structure, or use project__get_outline / project__skim_outline / project__find_section to map it before paging through. project__grep_project finds which file mentions a topic. project__edit_file changes exactly the text you quote from a fresh read; project__write_file replaces a whole file; project__apply_patch changes several files in one approved batch. Files must be read in the current request before an edit is accepted. The project tools compile a .typ file they just changed and report the result — read that before telling the user you are done. project__run_typst_check compiles a snippet; project__convert_markdown_to_typst converts Markdown you are unsure about. export_document, export_markdown, create_folder and copy_files assemble a delivery package instead of reaching for Python.")
+            let searchHint = localTools.ragToolEnabled
+                ? "project__search_project finds relevant passages by meaning (prefer this for topics and conceptual questions — it returns a few curated excerpts instead of flooding context). project__grep_project finds exact words, symbols, labels, or regex matches."
+                : "project__grep_project finds exact words, symbols, labels, or regex matches."
+            lines.append("Project tools (this conversation's scope only): project__read_file reads a document by path relative to the \(localTools.scope.noun) root — pass outline: true first on a long file to get its structure, or use project__get_outline / project__skim_outline / project__find_section to map it before paging through. \(searchHint) project__edit_file changes exactly the text you quote from a fresh read; project__write_file replaces a whole file; project__apply_patch changes several files in one approved batch. Files must be read in the current request before an edit is accepted. The project tools compile a .typ file they just changed and report the result — read that before telling the user you are done. project__run_typst_check compiles a snippet; project__convert_markdown_to_typst converts Markdown you are unsure about. export_document, export_markdown, create_folder and copy_files assemble a delivery package instead of reaching for Python.")
         } else {
             lines.append("No project or notebook is open, so the project tools cannot read or write files. You can still answer questions, and the machine-level file tools can read any path the user names.")
         }

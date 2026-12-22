@@ -285,11 +285,13 @@ final class AIChatSessionStore: ObservableObject {
         observeActivity(manager)
     }
 
-    /// Hands a conversation its window's collaborators. `mcp` is injected here
-    /// rather than in `AIChatManager.init` because the store owns the
-    /// `ProjectContext`: without it every chat's `mcp` stayed nil, so no MCP
-    /// tool was ever declared and live server calls failed with "MCP is not
-    /// connected in this conversation".
+    /// Hands a conversation its window's collaborators. `mcp` and
+    /// `localTools.rag` are injected here rather than in `AIChatManager.init`
+    /// because the store owns the `ProjectContext`: without it every chat's
+    /// `mcp` stayed nil (so no MCP tool was ever declared and live server calls
+    /// failed with "MCP is not connected in this conversation") and
+    /// `localTools.rag` stayed nil (so `search_project` always fell back to
+    /// literal grep and post-compaction rehydration never ran).
     ///
     /// `seedToolSelections()` runs again afterwards because the agent seeds
     /// its selections in its own init, before this attachment — with no
@@ -298,6 +300,7 @@ final class AIChatSessionStore: ObservableObject {
         manager.sessionStore = self
         manager.context = context
         manager.mcp = context?.mcp
+        manager.localTools.rag = context?.rag
         manager.seedToolSelections()
     }
 

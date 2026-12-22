@@ -1211,6 +1211,76 @@ class RAGManager: ObservableObject {
         })
     }
 
+    struct IndexedChunkSimilarity: Sendable {
+        let path: String
+        let startLine: Int
+        let endLine: Int
+        let similarity: Double
+        let isStale: Bool
+    }
+
+    struct IndexedChunkScores: Sendable {
+        let chunks: [IndexedChunkSimilarity]
+        let modelName: String
+        let isAppleBuiltIn: Bool
+    }
+
+    /// Exact cosine similarity for persisted index chunks (optionally narrowed
+    /// to one project-relative `path`). Used by `find_section` to reuse the
+    /// project index's vectors instead of re-embedding every section into a
+    /// separate in-memory cache. Returns `nil` when there is no compatible
+    /// index or the query cannot be embedded.
+    func indexedChunkSimilarities(query: String, path: String? = nil) async -> IndexedChunkScores? {
+        guard let db = db, let currentProjectDir = currentProjectDir, let indexed = indexedFingerprint else {
+            return nil
+        }
+        guard currentFingerprint(dimensions: indexed.dimensions).identity == indexed.identity else {
+            return nil
+        }
+        let queryVector: [Float]
+        do {
+            queryVector = try await embedQuery(query)
+        } catch {
+            return nil
+        }
+        guard queryVector.count == indexed.dimensions else { return nil }
+
+        let whereClause = path != nil ? "WHERE f.path = ?" : ""
+        let sql = """
+        SELECT f.path, c.embedding, c.start_line, c.end_line, f.last_modified
+        FROM chunks AS c
+        JOIN files AS f ON c.file_id = f.id
+        \(whereClause);
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        if let path { stmt?.bind(path, at: 1) }
+
+        let expectedBytes = queryVector.count * MemoryLayout<Float>.size
+        var chunks: [IndexedChunkSimilarity] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard Int(sqlite3_column_bytes(stmt, 1)) == expectedBytes,
+                  let bytes = sqlite3_column_blob(stmt, 1),
+                  let rawPath = sqlite3_column_text(stmt, 0) else { continue }
+            var stored = [Float](repeating: 0, count: queryVector.count)
+            _ = stored.withUnsafeMutableBytes { memcpy($0.baseAddress!, bytes, expectedBytes) }
+            guard let distance = RAGRelevance.cosineDistance(queryVector, stored) else { continue }
+            let relativePath = String(cString: rawPath)
+            let fileURL = currentProjectDir.appendingPathComponent(relativePath)
+            chunks.append(IndexedChunkSimilarity(
+                path: relativePath,
+                startLine: Int(sqlite3_column_int64(stmt, 2)),
+                endLine: Int(sqlite3_column_int64(stmt, 3)),
+                similarity: Double(1 - distance),
+                isStale: Self.changedSinceIndexed(fileURL, indexedAt: sqlite3_column_double(stmt, 4))
+            ))
+        }
+        let isAppleBuiltIn = activeProvider is LocalEmbeddingProvider
+        let modelName = indexed.model.isEmpty ? indexed.source : indexed.model
+        return IndexedChunkScores(chunks: chunks, modelName: modelName, isAppleBuiltIn: isAppleBuiltIn)
+    }
+
     /// True when the file is gone or was modified after the indexed copy.
     /// The watcher re-indexes within seconds of a save, but a search can land
     /// in between, and line numbers from a stale passage point at the wrong
