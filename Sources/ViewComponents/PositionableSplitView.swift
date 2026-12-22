@@ -29,6 +29,37 @@ class PositionableSplitView: CustomSplitView {
     /// `makeNSView`/`updateNSView` are still running.
     var pendingDividerPosition: ((NSSplitView) -> CGFloat)?
 
+    /// True strictly while the user is dragging this split view's divider.
+    /// Tracked in `mouseDown(with:)` instead of `constrainMinCoordinate`,
+    /// because AppKit also calls `constrainMinCoordinate` during window edge
+    /// resizes and titlebar drags across monitors (while the left mouse
+    /// button is held down), which would falsely look like a divider drag and
+    /// overwrite the saved proportions.
+    var isUserDraggingDivider = false
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let hitsDivider = isPointInDivider(point)
+        if hitsDivider { isUserDraggingDivider = true }
+        super.mouseDown(with: event)
+        if hitsDivider { isUserDraggingDivider = false }
+    }
+
+    private func isPointInDivider(_ point: NSPoint) -> Bool {
+        guard subviews.count >= 2 else { return false }
+        let tolerance = max(dividerThickness, 8)
+        let first = subviews[0].frame
+        if isVertical {
+            let dividerMinX = first.maxX - 2
+            let dividerMaxX = dividerMinX + tolerance + 4
+            return point.x >= dividerMinX && point.x <= dividerMaxX
+        } else {
+            let dividerMinY = first.maxY - 2
+            let dividerMaxY = dividerMinY + tolerance + 4
+            return point.y >= dividerMinY && point.y <= dividerMaxY
+        }
+    }
+
     override func resizeSubviews(withOldSize oldSize: NSSize) {
         super.resizeSubviews(withOldSize: oldSize)
         schedulePendingDivider()
@@ -58,11 +89,11 @@ class PositionableSplitView: CustomSplitView {
         guard pendingDividerPosition != nil, subviews.count >= 2 else { return }
         let length = isVertical ? bounds.width : bounds.height
         guard length > 0 else { return }
-        // The window may not sit on a screen yet — a cold launch, a window
-        // still being placed. The saved layout is per display, so resolving
-        // now could read the wrong display's layout, or none at all. Wait a
-        // moment (bounded); after that the resolver applies its default.
-        if window?.screen == nil, attempt < 20 {
+        // The window may not sit on a screen yet (cold launch, placement) or
+        // may still be at a transient tiny size before its final frame lands.
+        // Wait a moment (bounded); after that apply the resolver's value (or
+        // an even split if still very narrow).
+        if (window?.screen == nil || length <= 100), attempt < 20 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                 self?.applyPendingDivider(attempt: attempt + 1)
             }
@@ -70,7 +101,11 @@ class PositionableSplitView: CustomSplitView {
         }
         guard let resolve = pendingDividerPosition else { return }
         pendingDividerPosition = nil
-        // Never starve the other pane if the window is very small.
-        setPosition(min(max(resolve(self), 0), length - 100), ofDividerAt: 0)
+        if length <= 100 {
+            setPosition(length / 2, ofDividerAt: 0)
+        } else {
+            // Never starve the other pane if the window is very small.
+            setPosition(min(max(resolve(self), 0), length - 100), ofDividerAt: 0)
+        }
     }
 }

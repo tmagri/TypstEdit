@@ -154,31 +154,29 @@ final class ResizableSplitCoordinator: NSObject, NSSplitViewDelegate {
         return length * fraction
     }
 
-    // AppKit consults this at the start of a divider drag (and may again
-    // during it). With the mouse button held down, that can only be the
-    // user: programmatic `setPosition` is also routed through the
-    // constraint callbacks, but never while a button is held. This split
-    // has no minimum, so the proposal passes through unchanged.
+    // This split has no minimum, so the proposal passes through unchanged.
+    // Divider drag detection lives in `PositionableSplitView.mouseDown(with:)`,
+    // not here — AppKit also calls this method during window edge resizes and
+    // titlebar drags across monitors while the mouse button is held down.
     func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        if NSEvent.pressedMouseButtons & 1 != 0 { isUserDraggingDivider = true }
         return proposedMinimumPosition
     }
 
     // Saves the divider's position as a fraction of the split's length,
     // debounced so a drag doesn't write on every pixel of movement.
     func splitViewDidResizeSubviews(_ notification: Notification) {
-        // Save while a drag is live; the clear (below) only ends the drag
-        // once the mouse button is up.
-        if isUserDraggingDivider,
-           let splitView = notification.object as? NSSplitView,
-           splitView.subviews.count >= 2 {
+        guard let splitView = notification.object as? NSSplitView else { return }
+        let isDragging = isUserDraggingDivider
+            || (splitView as? PositionableSplitView)?.isUserDraggingDivider == true
+        if isDragging,
+           splitView.subviews.count >= 2,
+           let screen = splitView.window?.screen {
             let length = isVertical ? splitView.bounds.width : splitView.bounds.height
             let leftFrame = splitView.subviews[0].frame
             let leftLength = isVertical ? leftFrame.width : leftFrame.height
             if length > 1, leftLength > 1 {
                 let fraction = leftLength / length
                 if fraction.isFinite, fraction > 0, fraction < 1 {
-                    let screen = splitView.window?.screen
                     let isVertical = self.isVertical
                     persistWorkItem?.cancel()
                     let item = DispatchWorkItem {
@@ -189,9 +187,7 @@ final class ResizableSplitCoordinator: NSObject, NSSplitViewDelegate {
                 }
             }
         }
-        // The mouse button is up, so a drag that began earlier has ended:
-        // from here on, resizes come from something else (the restore
-        // itself, a window resize), not from the user.
+        // Reset the test-driven flag once the mouse button is up.
         if NSEvent.pressedMouseButtons & 1 == 0 { isUserDraggingDivider = false }
     }
 
