@@ -134,6 +134,27 @@ final class DarkModeContrastTests: XCTestCase {
             "Colours inside light-filled surfaces must stay dark for their light background")
     }
 
+    func testPartialStrokeEdgesGetDarkStrokeColour() {
+        let source = """
+        #rect(stroke: (top: 1pt, bottom: 1pt, left: 2pt + rgb("#ff0000")))
+        #table(stroke: (left: 0.5pt, right: 0.5pt), columns: 1)[Cell]
+        """
+        let rewritten = TypstCompiler.applyDarkModeRewrites(source)
+        XCTAssertTrue(rewritten.contains("top: 1pt + rgb(\"#d1d1d1\")"), rewritten)
+        XCTAssertTrue(rewritten.contains("bottom: 1pt + rgb(\"#d1d1d1\")"), rewritten)
+        XCTAssertTrue(rewritten.contains("left: 2pt + rgb(\"#ff0000\")"), rewritten)
+        XCTAssertTrue(rewritten.contains("right: 0.5pt + rgb(\"#d1d1d1\")"), rewritten)
+    }
+
+    func testPageMarginsAreNotRewrittenAsStrokes() {
+        let source = """
+        #set page(paper: "us-letter", footer: context align(center)[*COMPANY CONFIDENTIAL* \\ Page #counter(page).display() of #counter(page).final().first()], margin: (top: 62pt, bottom: 96.5pt, left: 51pt, right: 50pt))
+        """
+        let rewritten = TypstCompiler.applyDarkModeRewrites(source)
+        XCTAssertEqual(rewritten, source, "Page margins are lengths, not stroke edges")
+        XCTAssertFalse(rewritten.contains("62pt + rgb"), rewritten)
+    }
+
     func testDocumentWithExplicitDarkTextIsReadableInDarkPreview() throws {
         let svg = try compileDarkPreviewSVG("""
         #set text(fill: rgb("#1f2937"))

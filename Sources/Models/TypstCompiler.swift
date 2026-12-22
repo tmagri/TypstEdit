@@ -4,7 +4,7 @@ import Combine
 // MARK: - Precompiled Regexes
 
 enum CompilerRegex {
-    static let stroke = try! NSRegularExpression(pattern: "((?:bottom|top|left|right)\\s*:\\s*[0-9.]+\\s*pt)(?!\\s*\\+)", options: [.caseInsensitive])
+    static let stroke = try! NSRegularExpression(pattern: "((?<![A-Za-z0-9_-])(?:bottom|top|left|right)\\s*:\\s*[0-9.]+\\s*pt)(?!\\s*\\+)", options: [.caseInsensitive])
     static let luma = try! NSRegularExpression(pattern: "luma\\(\\s*([0-9.]+)\\s*(%?)\\s*\\)", options: [.caseInsensitive])
     static let black = try! NSRegularExpression(pattern: "(:\\s*\\b)(black|rgb\\(\\s*0\\s*,\\s*0\\s*,\\s*0\\s*\\)|rgb\\(\"#000000\"\\))(\\b|\\))", options: [.caseInsensitive])
     static let markdownConverterFunc = try! NSRegularExpression(pattern: #"^#([A-Za-z][A-Za-z0-9_]*)[\[(]"#)
@@ -1852,12 +1852,7 @@ class TypstCompiler: ObservableObject {
     nonisolated static func applyDarkModeRewrites(_ source: String) -> String {
         var finalSource = source
         // 1. Inject the color into partial strokes safely
-        finalSource = CompilerRegex.stroke.stringByReplacingMatches(
-            in: finalSource,
-            options: [],
-            range: NSRange(0..<finalSource.utf16.count),
-            withTemplate: "$1 + rgb(\"#d1d1d1\")"
-        )
+        finalSource = rewritePartialStrokeColors(in: finalSource)
 
         // 2. Automatically invert luma() for dark mode (e.g., luma(220) -> luma(35))
         let nsString = NSMutableString(string: finalSource)
@@ -1896,6 +1891,151 @@ class TypstCompiler: ObservableObject {
         // for the dark page, leaving colours on light-filled surfaces alone.
         finalSource = DarkModeColorAdapter.adaptTextColors(in: finalSource)
         return finalSource
+    }
+
+    /// Injects the dark stroke colour into edge-specific stroke dictionaries such
+    /// as `stroke: (top: 1pt, bottom: 1pt)`. Scoped to the value of a `stroke:`
+    /// argument so identically named length keys elsewhere — notably
+    /// `margin: (top: 62pt, left: 51pt)`, `inset: (left: …)` — are never
+    /// rewritten into invalid `62pt + rgb(…)` expressions.
+    private nonisolated static func rewritePartialStrokeColors(in source: String) -> String {
+        guard source.contains("stroke") else { return source }
+        let chars = Array(source)
+        let count = chars.count
+        var output = ""
+        output.reserveCapacity(source.count)
+        var index = 0
+
+        func isIdentifierCharacter(_ ch: Character) -> Bool {
+            ch.isLetter || ch.isNumber || ch == "_" || ch == "-"
+        }
+
+        func appendCommentsAndStrings(at start: Int) -> Int? {
+            if chars[start] == "/", start + 1 < count, chars[start + 1] == "/" {
+                var end = start
+                while end < count, chars[end] != "\n" { end += 1 }
+                output.append(contentsOf: chars[start..<end])
+                return end
+            }
+            if chars[start] == "/", start + 1 < count, chars[start + 1] == "*" {
+                var end = start + 2
+                while end < count {
+                    if chars[end] == "*", end + 1 < count, chars[end + 1] == "/" {
+                        end += 2
+                        break
+                    }
+                    end += 1
+                }
+                output.append(contentsOf: chars[start..<end])
+                return end
+            }
+            if chars[start] == "\"" {
+                var end = start + 1
+                while end < count {
+                    if chars[end] == "\\", end + 1 < count {
+                        end += 2
+                    } else if chars[end] == "\"" {
+                        end += 1
+                        break
+                    } else {
+                        end += 1
+                    }
+                }
+                output.append(contentsOf: chars[start..<end])
+                return end
+            }
+            return nil
+        }
+
+        while index < count {
+            if let next = appendCommentsAndStrings(at: index) {
+                index = next
+                continue
+            }
+
+            // Match the `stroke` keyword as a whole identifier.
+            if chars[index] == "s",
+               String(chars[index..<min(index + 6, count)]) == "stroke",
+               index == 0 || !isIdentifierCharacter(chars[index - 1]),
+               index + 6 >= count || !isIdentifierCharacter(chars[index + 6]) {
+                var cursor = index + 6
+                while cursor < count, chars[cursor].isWhitespace { cursor += 1 }
+                if cursor < count, chars[cursor] == ":" {
+                    cursor += 1
+                    while cursor < count, chars[cursor].isWhitespace { cursor += 1 }
+                    if cursor < count, chars[cursor] == "(" {
+                        // Find the matching close paren, skipping nested calls
+                        // (e.g. rgb("#…")) and quoted strings/comments.
+                        let openIndex = cursor
+                        var depth = 0
+                        var end = cursor
+                        var sawClose = false
+                        while end < count {
+                            let ch = chars[end]
+                            if ch == "/", end + 1 < count, chars[end + 1] == "/" {
+                                while end < count, chars[end] != "\n" { end += 1 }
+                                continue
+                            }
+                            if ch == "/", end + 1 < count, chars[end + 1] == "*" {
+                                end += 2
+                                while end < count {
+                                    if chars[end] == "*", end + 1 < count, chars[end + 1] == "/" {
+                                        end += 2
+                                        break
+                                    }
+                                    end += 1
+                                }
+                                continue
+                            }
+                            if ch == "\"" {
+                                end += 1
+                                while end < count {
+                                    if chars[end] == "\\", end + 1 < count {
+                                        end += 2
+                                    } else if chars[end] == "\"" {
+                                        end += 1
+                                        break
+                                    } else {
+                                        end += 1
+                                    }
+                                }
+                                continue
+                            }
+                            if ch == "(" { depth += 1 }
+                            if ch == ")" {
+                                depth -= 1
+                                if depth == 0 {
+                                    end += 1
+                                    sawClose = true
+                                    break
+                                }
+                            }
+                            end += 1
+                        }
+
+                        if sawClose, end <= count {
+                            // Keep the `stroke:` prefix as-is and rewrite only
+                            // the parenthesised dictionary.
+                            output.append(contentsOf: chars[index..<openIndex])
+                            let dict = String(chars[openIndex..<end])
+                            let rewritten = CompilerRegex.stroke.stringByReplacingMatches(
+                                in: dict,
+                                options: [],
+                                range: NSRange(0..<(dict as NSString).length),
+                                withTemplate: "$1 + rgb(\"#d1d1d1\")"
+                            )
+                            output.append(rewritten)
+                            index = end
+                            continue
+                        }
+                    }
+                }
+            }
+
+            output.append(chars[index])
+            index += 1
+        }
+        return output
     }
 
     /// Rewrites `font:` named-argument values naming fonts that don't ship on
