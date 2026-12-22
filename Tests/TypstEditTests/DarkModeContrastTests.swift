@@ -20,12 +20,14 @@ final class DarkModeContrastTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
 
         // Page fill is cleared after the dark preamble so the only source of
-        // dark ink in the SVG is the recoloured text itself.
+        // dark ink in the SVG is the recoloured text itself. The fixture body
+        // goes through the same dark-mode rewrites as a live preview.
+        let adaptedBody = TypstCompiler.applyDarkModeRewrites(body)
         var source = TypstCompiler.darkModePreamble
         if includesNotePreamble {
             source += TypstCompiler.notePreamble
         }
-        source += "#set page(fill: none)\n" + body
+        source += "#set page(fill: none)\n" + adaptedBody
 
         let input = directory.appendingPathComponent("preview.typ")
         let output = directory.appendingPathComponent("preview.svg")
@@ -95,6 +97,57 @@ final class DarkModeContrastTests: XCTestCase {
             includesNotePreamble: true)
         XCTAssertTrue(svg.contains("fill=\"#eef2f7\""), "The note box keeps its authored light fill")
         XCTAssertTrue(svg.contains(darkInk), "Note box body text must be dark in the dark preview")
-        XCTAssertFalse(svg.contains(lightInk), "Note box body text must not stay light gray")
+        XCTAssertFalse(svg.contains(lightInk), "Note box body text must stay light gray")
+    }
+
+    func testExplicitDarkTextColoursAreLightened() {
+        let source = """
+        #set text(font: ("Graphik", "Arial"), size: 10.5pt, fill: rgb("#1f2937"))
+        #set text(size: 8.5pt, fill: rgb("#6b7280"))
+        #show heading.where(level: 1): it => {
+          set text(size: 15pt, weight: "bold", fill: rgb("#0f4c81"))
+          it
+        }
+        #text(size: 15pt, fill: rgb("#374151"))[Subtitle]
+        """
+        let rewritten = TypstCompiler.applyDarkModeRewrites(source)
+        XCTAssertTrue(rewritten.contains("fill: rgb(\"#8fa3c0\")"), rewritten)
+        XCTAssertTrue(rewritten.contains("fill: rgb(\"#9da2ad\")"), rewritten)
+        XCTAssertTrue(rewritten.contains("fill: rgb(\"#59a8ec\")"), rewritten)
+        XCTAssertTrue(rewritten.contains("fill: rgb(\"#96a3b8\")"), rewritten)
+        XCTAssertFalse(rewritten.contains("#1f2937"), rewritten)
+        XCTAssertFalse(rewritten.contains("#0f4c81"), rewritten)
+    }
+
+    func testLightSurfaceColoursAreNotLightened() {
+        let source = """
+        #block(fill: rgb("#eef4ee"), inset: 10pt)[
+          #text(weight: "bold", fill: rgb("#1c6b32"))[The short version]
+          Body
+        ]
+        #box(fill: rgb("#f8fafc"))[
+          #text(fill: rgb("#8a2f2f"))[STOP]
+        ]
+        """
+        XCTAssertEqual(
+            TypstCompiler.applyDarkModeRewrites(source), source,
+            "Colours inside light-filled surfaces must stay dark for their light background")
+    }
+
+    func testDocumentWithExplicitDarkTextIsReadableInDarkPreview() throws {
+        let svg = try compileDarkPreviewSVG("""
+        #set text(fill: rgb("#1f2937"))
+        Body text on the dark page.
+        #block(fill: rgb("#eef4ee"), inset: 8pt)[Light callout text.]
+        #table(
+          columns: 1,
+          fill: (_, row) => if row == 0 { rgb("#e0f2fe") } else { white },
+          table.header([Header]),
+          [Cell body],
+        )
+        """)
+        XCTAssertTrue(svg.contains("fill=\"#8fa3c0\""), "Dark page body text must be lightened")
+        XCTAssertFalse(svg.contains("fill=\"#1f2937\""), "Original dark text must not remain on the dark page")
+        XCTAssertTrue(svg.contains(darkInk), "Text on light callout and table surfaces must be dark")
     }
 }

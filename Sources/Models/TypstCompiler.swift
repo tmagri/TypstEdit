@@ -299,17 +299,27 @@ class TypstCompiler: ObservableObject {
 // Explicit light surfaces in dark mode keep their authored fill; give their
 // inherited text dark ink so callouts, note boxes and coloured table cells
 // stay readable. Nested dark surfaces switch back to light ink.
-#let _typstedit-recolor(it, dark-ink, light-ink) = {
+#let _typstedit-recolor(it, dark-ink, light-ink, force-dark: false) = {
   let fill = it.at("fill", default: none)
   if fill != none and fill != auto and type(fill) == color {
     let lightness = luma(fill).components().at(0)
     if lightness > 50% {
-      [
-        #set text(fill: dark-ink)
-        #show raw.where(block: false): set text(fill: dark-ink)
-        #show link: set text(fill: rgb("#0969da"))
-        #it
-      ]
+      if force-dark {
+        [
+          #set text(fill: dark-ink)
+          #show text: set text(fill: dark-ink)
+          #show raw.where(block: false): set text(fill: dark-ink)
+          #show link: set text(fill: rgb("#0969da"))
+          #it
+        ]
+      } else {
+        [
+          #set text(fill: dark-ink)
+          #show raw.where(block: false): set text(fill: dark-ink)
+          #show link: set text(fill: rgb("#0969da"))
+          #it
+        ]
+      }
     } else {
       [
         #set text(fill: light-ink)
@@ -324,7 +334,7 @@ class TypstCompiler: ObservableObject {
 }
 #show block: it => _typstedit-recolor(it, rgb("#1a1a1a"), rgb("#d1d1d1"))
 #show box: it => _typstedit-recolor(it, rgb("#1a1a1a"), rgb("#d1d1d1"))
-#show table.cell: it => _typstedit-recolor(it, rgb("#1a1a1a"), rgb("#d1d1d1"))
+#show table.cell: it => _typstedit-recolor(it, rgb("#1a1a1a"), rgb("#d1d1d1"), force-dark: true)
 #show highlight: it => _typstedit-recolor(it, rgb("#1a1a1a"), rgb("#d1d1d1"))
 """ + "\n"
 
@@ -1870,6 +1880,10 @@ class TypstCompiler: ObservableObject {
             range: NSRange(0..<finalSource.utf16.count),
             withTemplate: "$1rgb(\"#d1d1d1\")"
         )
+
+        // 4. Lighten explicit dark text colours (e.g. `#set text(fill: rgb("#1f2937"))`)
+        // for the dark page, leaving colours on light-filled surfaces alone.
+        finalSource = DarkModeColorAdapter.adaptTextColors(in: finalSource)
         return finalSource
     }
 

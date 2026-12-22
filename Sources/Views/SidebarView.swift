@@ -1094,6 +1094,12 @@ struct SidebarRow: View {
                 NSWorkspace.shared.open(node.url)
             }
 
+            Button("Copy as Pathname") {
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                pasteboard.setString(node.url.path, forType: .string)
+            }
+
             if node.isDirectory {
                 Divider()
 
