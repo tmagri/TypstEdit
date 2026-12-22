@@ -192,6 +192,11 @@ class TypstCompiler: ObservableObject {
     /// features disappear — they survive a successful recompile, like
     /// `noteWarnings`.
     private var calcWarnings: [TypstError] = []
+    /// Advisory static-analysis warnings from `TypstLinter` (deprecated APIs,
+    /// likely bugs, duplicate `#let`/`#import`, unreachable code, and
+    /// `ReferenceChecker` duplicate/unused labels). Computed on the original
+    /// editor source so line/column offsets match 1:1.
+    private var lintWarnings: [TypstError] = []
 
     /// True when the open document uses TypstEdit calculator features
     /// (`#calc`, `calc-param`, `plot`, `BesselJ`…) AND the file type expects
@@ -220,7 +225,7 @@ class TypstCompiler: ObservableObject {
     /// marker: every observer is O(list) per update, and a rough conversion can
     /// produce thousands of diagnostics that no UI should render at once.
     private func publishIssues() {
-        var combined = typstErrors + typstWarnings + noteWarnings + calcWarnings
+        var combined = typstErrors + typstWarnings + noteWarnings + calcWarnings + lintWarnings
         if combined.count > Self.maxPublishedIssues {
             let hidden = combined.count - Self.maxPublishedIssues
             combined.removeLast(hidden)
@@ -944,11 +949,17 @@ class TypstCompiler: ObservableObject {
                 try finalSourceToWrite.write(to: shadowSourceURL, atomically: true, encoding: .utf8)
             }.value
             
+            let fileNameForLint = fileURL.lastPathComponent
+            let pendingLintWarnings = await Task.detached {
+                TypstLinter.lintWarnings(source, filePath: fileNameForLint)
+            }.value
+
             // Reset the issue list for the new content: drop stale compile errors
             // and warnings, and install the freshly-computed operator-delimiting
-            // warnings. We're on the main actor here, so this lands before
+            // and lint warnings. We're on the main actor here, so this lands before
             // `startWatching` below.
             self.noteWarnings = pendingNoteWarnings
+            self.lintWarnings = pendingLintWarnings
             self.typstErrors = []
             self.typstWarnings = []
             self.publishIssues()        } catch {
