@@ -74,7 +74,7 @@ struct PDFImporter: Sendable {
             }
             // Ruled tables first: their rules also keep text runs from
             // crossing cell borders.
-            let layer: (runs: [PDFTextRun], all: [PDFTextRun], tables: [PDFRegion], images: [PDFImagePlacement])? = options.forceOCR ? nil : autoreleasepool {
+            let layer: (runs: [PDFTextRun], all: [PDFTextRun], tables: [PDFRegion], images: [PDFImagePlacement], fills: [PDFLatticeTables.PaintedRect])? = options.forceOCR ? nil : autoreleasepool {
                 let rulings = PDFLatticeTables.rulings(page: page, displaySize: size)
                 let links = PDFPageExtractor.linkTargets(for: page)
                 guard var runs = PDFPageExtractor.textLayerRuns(for: page, barriers: rulings.vertical, links: links) else { return nil }
@@ -85,13 +85,14 @@ struct PDFImporter: Sendable {
                 let images = PDFImages.on(page: page)
                 let lattice = PDFLatticeTables.tables(from: rulings, runs: runs, images: images)
                 runs = runs.enumerated().filter { !lattice.consumed.contains($0.offset) }.map(\.element)
-                return (runs, all, lattice.regions, images)
+                return (runs, all, lattice.regions, images, rulings.fills)
             }
             if let layer {
                 var item = PageWork(index: index, size: size, runs: layer.runs, presetTables: layer.tables,
                                     engine: .textLayer, sizesTrusted: !scanned)
                 item.bodySample = layer.all
                 item.images = layer.images
+                item.fills = layer.fills
                 work.append(item)            } else if let image = autoreleasepool(invoking: { PDFPageExtractor.render(page, scale: 3) }) {
                 progress("Recognising text on page \(index + 1)…")
                 let ocr = await PDFPageExtractor.recognize(image, page: page, displaySize: size, textLayer: nil)
@@ -156,10 +157,13 @@ struct PDFImporter: Sendable {
                 }
             }
         }
-        let bodySize = PDFLayoutAnalyzer.bodyFontSize(work.flatMap(\.sizeSample))
+        let sampleRuns = work.flatMap(\.sizeSample)
+        let bodySize = PDFLayoutAnalyzer.bodyFontSize(sampleRuns)
+        let bodyFont = PDFLayoutAnalyzer.bodyFontName(sampleRuns)
 
         // 3. Tables, figures and reading order, page by page.
         document.bodyFontSize = bodySize
+        document.bodyFontName = bodyFont
         for item in work {
             try Task.checkCancellation()
             guard let page = pdf.page(at: item.index) else { continue }
@@ -221,12 +225,25 @@ struct PDFImporter: Sendable {
                 let pageBody = pageProse >= 600 ? PDFLayoutAnalyzer.bodyFontSize(sample) : bodySize
                 // Untrusted sizes: no heading by size at all.
                 let factor: CGFloat = !item.sizesTrusted ? 100 : (PDFLayoutAnalyzer.sizeIsReliable(runs) ? 1.15 : 1.8)
-                return PDFLayoutAnalyzer.assemblePage(runs: runs, regions: regions, bodyFontSize: pageBody,
-                                                      headingSizeFactor: factor)
+                var assembled = PDFLayoutAnalyzer.assemblePage(runs: runs, regions: regions, bodyFontSize: pageBody,
+                                                               headingSizeFactor: factor)
+                if !item.fills.isEmpty {
+                    for i in assembled.indices {
+                        switch assembled[i].kind {
+                        case .table, .figure, .formula, .contents:
+                            continue
+                        default:
+                            assembled[i].backgroundColor = PDFLatticeTables.backgroundFill(
+                                for: assembled[i].rect, in: item.fills)
+                        }
+                    }
+                }
+                return assembled
             }
             document.pages.append(PDFImportedPage(index: item.index, size: item.size, blocks: blocks, engine: item.engine))
         }
         PDFLayoutAnalyzer.finalize(&document)
+        document.margins = measureMargins(document)
         // The PDF's bookmarks, when it has them, are the authority on headings.
         PDFOutlineHeadings.apply(PDFOutlineHeadings.entries(of: pdf), to: &document)
 
@@ -272,6 +289,9 @@ struct PDFImporter: Sendable {
         /// The page's own pictures, read from the content stream, with their
         /// placement rects and bytes.
         var images: [PDFImagePlacement] = []
+        /// Filled background rectangles from the content stream (used for
+        /// paragraph shading and callout boxes).
+        var fills: [PDFLatticeTables.PaintedRect] = []
         var sizeSample: [PDFTextRun] { bodySample.isEmpty ? runs : bodySample }
     }
 
@@ -347,6 +367,33 @@ struct PDFImporter: Sendable {
         for name in names where name.range(of: #"^p\d+-(figure|table|equation|image)\d+\.(png|jpg)$"#, options: .regularExpression) != nil {
             try? manager.removeItem(at: assetsDirectory.appendingPathComponent(name))
         }
+    }
+
+    /// Estimates document margins from the median outer edges of body blocks.
+    private func measureMargins(_ document: PDFImportedDocument) -> PDFPageMargins? {
+        var lefts: [CGFloat] = []
+        var rights: [CGFloat] = []
+        var tops: [CGFloat] = []
+        var bottoms: [CGFloat] = []
+        for page in document.pages where page.size.width > 100 && page.size.height > 100 && !page.blocks.isEmpty {
+            let rects = page.blocks.map(\.rect).filter { !$0.isNull && $0.width > 2 && $0.height > 2 }
+            guard let minX = rects.map(\.minX).min(),
+                  let maxX = rects.map(\.maxX).max(),
+                  let minY = rects.map(\.minY).min(),
+                  let maxY = rects.map(\.maxY).max() else { continue }
+            lefts.append(max(0, minX))
+            rights.append(max(0, page.size.width - maxX))
+            bottoms.append(max(0, minY))
+            tops.append(max(0, page.size.height - maxY))
+        }
+        guard !lefts.isEmpty else { return nil }
+        func clamp(_ values: [CGFloat]) -> CGFloat {
+            let sorted = values.sorted()
+            let med = sorted[sorted.count / 2]
+            return min(max(med, 18), 120)
+        }
+        return PDFPageMargins(top: clamp(tops), bottom: clamp(bottoms),
+                              left: clamp(lefts), right: clamp(rights))
     }
 
     private func writeCrops(_ document: inout PDFImportedDocument, pdf: PDFDocument, warnings: inout [String]) throws {

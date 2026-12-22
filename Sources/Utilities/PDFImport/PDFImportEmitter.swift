@@ -17,8 +17,15 @@ enum PDFImportEmitter {
         out.append("// Search for TODO(import) to review formulas and tables that need a check.")
         out.append(pageSetup(document))
         // OCR layers can report implausible sizes; keep the default then.
+        var textArgs: [String] = []
+        if let font = document.bodyFontName, !font.isEmpty {
+            textArgs.append("font: \"\(escapeString(font))\"")
+        }
         if (7...16).contains(document.bodyFontSize) {
-            out.append("#set text(size: \(formatPoints(document.bodyFontSize)))")
+            textArgs.append("size: \(formatPoints(document.bodyFontSize))")
+        }
+        if !textArgs.isEmpty {
+            out.append("#set text(\(textArgs.joined(separator: ", ")))")
         }
         out.append("#set par(justify: true)")
         // Justified text in narrow cells stretches its spaces.
@@ -45,12 +52,12 @@ enum PDFImportEmitter {
                 if case .listItem = block.kind {
                     var end = index
                     while end < blocks.count, case .listItem = blocks[end].kind { end += 1 }
-                    out.append(typstList(blocks[index..<end]))
+                    out.append(typstList(blocks[index..<end], defaultFont: document.bodyFontName))
                     out.append("")
                     index = end
                     continue
                 }
-                if let rendered = typstBlock(block, contentWidth: contentWidth) {
+                if let rendered = typstBlock(block, contentWidth: contentWidth, defaultFont: document.bodyFontName) {
                     out.append(rendered)
                     out.append("")
                 }
@@ -61,31 +68,38 @@ enum PDFImportEmitter {
             .trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
     }
 
-    private static func typstBlock(_ block: PDFImportedBlock, contentWidth: CGFloat) -> String? {
+    private static func typstBlock(_ block: PDFImportedBlock, contentWidth: CGFloat, defaultFont: String? = nil) -> String? {
+        let rendered: String?
         switch (block.kind, block.content) {
         case (.heading(let level), .text(let text)):
-            let spans = renderSpans(block.spans, plain: text, atLineStart: false, dropBold: true)
-            return String(repeating: "=", count: level) + " " + spans
+            let spans = renderSpans(block.spans, plain: text, atLineStart: false, dropBold: true, defaultFont: defaultFont)
+            rendered = String(repeating: "=", count: level) + " " + spans
         case (.paragraph, .text(let text)), (.caption, .text(let text)):
-            return renderSpans(block.spans, plain: text, atLineStart: true)
+            rendered = renderSpans(block.spans, plain: text, atLineStart: true, defaultFont: defaultFont)
         case (.code(let language), .text(let text)):
-            return fenced(text, language: language)
+            rendered = fenced(text, language: language)
         case (_, .table(let table)):
-            return typstTable(table, rect: block.rect, contentWidth: contentWidth)
+            rendered = typstTable(table, rect: block.rect, contentWidth: contentWidth, defaultFont: defaultFont)
         case (_, .figure(let figure)):
-            return typstFigure(figure, rect: block.rect, contentWidth: contentWidth)
+            rendered = typstFigure(figure, rect: block.rect, contentWidth: contentWidth)
         case (_, .formula(let formula)):
-            return typstFormula(formula, rect: block.rect)
+            rendered = typstFormula(formula, rect: block.rect)
         default:
-            return nil
+            rendered = nil
         }
+        guard let rendered else { return nil }
+        if let fill = block.backgroundColor, !fill.isEmpty,
+           block.kind != .table, block.kind != .figure, block.kind != .formula {
+            return "#block(fill: rgb(\"\(fill)\"), inset: 6pt, width: 100%)[\n\(rendered)\n]"
+        }
+        return rendered
     }
 
     /// One list. Bullets become `- item`. Decimal labels use Typst's explicit
     /// numbering (`3. item`), so a list continued from the previous page
     /// keeps its numbers. Other labels ("(IV)", "(a)") are kept as written
     /// in a list with no marker, so cross-references to them stay valid.
-    static func typstList(_ items: ArraySlice<PDFImportedBlock>) -> String {
+    static func typstList(_ items: ArraySlice<PDFImportedBlock>, defaultFont: String? = nil) -> String {
         let parsed = items.map(listLabel)
         let labelled = parsed.contains { $0?.number == nil && $0 != nil }
         var lines: [String] = []
@@ -93,13 +107,13 @@ enum PDFImportEmitter {
             guard case .listItem(let depth, _) = block.kind else { continue }
             let indent = String(repeating: "  ", count: depth)
             if let label, let number = label.number {
-                lines.append(indent + "\(number). " + renderSpans(block.spans, plain: label.rest, atLineStart: false))
+                lines.append(indent + "\(number). " + renderSpans(block.spans, plain: label.rest, atLineStart: false, defaultFont: defaultFont))
             } else if let label {
-                lines.append(indent + "- " + renderSpans(block.spans, plain: label.label + " " + label.rest, atLineStart: false))
+                lines.append(indent + "- " + renderSpans(block.spans, plain: label.label + " " + label.rest, atLineStart: false, defaultFont: defaultFont))
             } else {
                 // In a marker-less (labelled) list a bullet item keeps its bullet.
                 lines.append(indent + "- " + (labelled ? "• " : "")
-                             + renderSpans(block.spans, plain: block.content.plainText, atLineStart: false))
+                             + renderSpans(block.spans, plain: block.content.plainText, atLineStart: false, defaultFont: defaultFont))
             }
         }
         let body = lines.joined(separator: "\n")
@@ -118,9 +132,9 @@ enum PDFImportEmitter {
         return (label, decimal ? marker.number : nil, rest)
     }
 
-    static func typstTable(_ table: PDFTableData, rect: CGRect, contentWidth: CGFloat) -> String {
+    static func typstTable(_ table: PDFTableData, rect: CGRect, contentWidth: CGFloat, defaultFont: String? = nil) -> String {
         let caption = table.caption.map { "  caption: [\(escapeMarkup(stripCaptionLabel($0), atLineStart: false))],\n" } ?? ""
-        let grid = typstGrid(table)
+        let grid = typstGrid(table, defaultFont: defaultFont)
 
         // Irregular table nobody fixed: show the original image, keep the
         // recovered cells in a comment, ready to uncomment.
@@ -140,22 +154,28 @@ enum PDFImportEmitter {
 
     /// `#table(...)` with the header wrapped in `table.header`, and merged
     /// cells as `table.cell(rowspan:, colspan:)`.
-    private static func typstGrid(_ table: PDFTableData) -> String {
+    private static func typstGrid(_ table: PDFTableData, defaultFont: String? = nil) -> String {
         let rows = table.normalizedRows
         guard !rows.isEmpty else { return "" }
         let columns = table.columnCount
-        if !table.spans.isEmpty { return typstSpannedGrid(table, rows: rows, columns: columns) }
+        if !table.spans.isEmpty { return typstSpannedGrid(table, rows: rows, columns: columns, defaultFont: defaultFont) }
         // Pictures, grouped by the cell that holds them.
         var imagesAt: [[Int]: [PDFCellImage]] = [:]
         for image in table.cellImages {
             imagesAt[[image.row, image.column], default: []].append(image)
         }
         var lines = ["#table(", "  columns: \(columnSpec(table, columns: columns)),", "  align: left,"]
+        if let stroke = tableStrokeSpec(table) {
+            lines.append("  stroke: \(stroke),")
+        }
         let headerCount = min(table.headerRows, rows.count - 1)
         if headerCount > 0 {
             let cells = rows.prefix(headerCount).enumerated().flatMap { rowIndex, row in
                 row.enumerated().map { column, text in
-                    cell(text, images: imagesAt[[rowIndex, column]] ?? [], cellWidth: cellWidth(table, column: column))
+                    formattedCell(table, row: rowIndex, column: column, text: text,
+                                  images: imagesAt[[rowIndex, column]] ?? [],
+                                  cellWidth: cellWidth(table, column: column),
+                                  defaultFont: defaultFont)
                 }
             }.joined(separator: ", ")
             lines.append("  table.header(\(cells)),")
@@ -163,11 +183,39 @@ enum PDFImportEmitter {
         for (rowIndex, row) in rows.dropFirst(max(headerCount, 0)).enumerated() {
             let actual = rowIndex + max(headerCount, 0)
             lines.append("  " + row.enumerated().map { column, text in
-                cell(text, images: imagesAt[[actual, column]] ?? [], cellWidth: cellWidth(table, column: column))
+                formattedCell(table, row: actual, column: column, text: text,
+                              images: imagesAt[[actual, column]] ?? [],
+                              cellWidth: cellWidth(table, column: column),
+                              defaultFont: defaultFont)
             }.joined(separator: ", ") + ",")
         }
         lines.append(")")
         return lines.joined(separator: "\n")
+    }
+
+    private static func tableStrokeSpec(_ table: PDFTableData) -> String? {
+        let hasWidth = table.borderWidth.map { $0 > 0.05 && $0 <= 3.0 } ?? false
+        let widthStr = hasWidth ? formatPoints(table.borderWidth!) : nil
+        let colorStr = table.borderColor.map { "rgb(\"\($0)\")" }
+        switch (widthStr, colorStr) {
+        case let (w?, c?): return "\(w) + \(c)"
+        case let (w?, nil): return w
+        case let (nil, c?): return c
+        case (nil, nil): return nil
+        }
+    }
+
+    private static func formattedCell(_ table: PDFTableData, row: Int, column: Int,
+                                      text: String, images: [PDFCellImage],
+                                      cellWidth: CGFloat?,
+                                      defaultFont: String? = nil) -> String {
+        let key = "\(row),\(column)"
+        let content = cell(text, spans: table.cellSpans?[key], images: images,
+                           cellWidth: cellWidth, defaultFont: defaultFont)
+        if let fill = table.cellFills?[key] {
+            return "table.cell(fill: rgb(\"\(fill)\"))\(content)"
+        }
+        return content
     }
 
     /// The original column widths as `fr` shares when the rules gave them
@@ -184,7 +232,7 @@ enum PDFImportEmitter {
     /// shifting everything left and pushing a colspan past the grid (hard
     /// compile error, first seen on SOP-DPK-AMR-002). Explicit positions
     /// also keep cells at their true coordinates when a hole sits mid-row.
-    private static func typstSpannedGrid(_ table: PDFTableData, rows: [[String]], columns: Int) -> String {
+    private static func typstSpannedGrid(_ table: PDFTableData, rows: [[String]], columns: Int, defaultFont: String? = nil) -> String {
         var covered = Set<[Int]>()
         var spanAt: [[Int]: PDFCellSpan] = [:]
         for span in table.spans {
@@ -203,20 +251,26 @@ enum PDFImportEmitter {
         // A header row must not be crossed by a span from below it.
         let header = table.headerRows > 0 && !table.spans.contains { $0.row == 0 && $0.rowSpan > 1 } ? 1 : 0
         var lines = ["#table(", "  columns: \(columnSpec(table, columns: columns)),", "  align: left + horizon,"]
+        if let stroke = tableStrokeSpec(table) {
+            lines.append("  stroke: \(stroke),")
+        }
         for (r, row) in rows.enumerated() {
             var cells: [String] = []
             for (c, text) in row.enumerated() where !covered.contains([r, c]) {
                 let span = spanAt[[r, c]]
                 let width = cellWidth(table, column: c, spanning: span?.columnSpan ?? 1)
-                let content = cell(text, images: imagesAt[[r, c]] ?? [], cellWidth: width)
+                let key = "\(r),\(c)"
+                let content = cell(text, spans: table.cellSpans?[key], images: imagesAt[[r, c]] ?? [],
+                                   cellWidth: width, defaultFont: defaultFont)
+                var arguments = ["x: \(c)", "y: \(r)"]
                 if let span {
-                    var arguments = ["x: \(c)", "y: \(r)"]
                     if span.rowSpan > 1 { arguments.append("rowspan: \(span.rowSpan)") }
                     if span.columnSpan > 1 { arguments.append("colspan: \(span.columnSpan)") }
-                    cells.append("table.cell(\(arguments.joined(separator: ", ")))\(content)")
-                } else {
-                    cells.append("table.cell(x: \(c), y: \(r))\(content)")
                 }
+                if let fill = table.cellFills?[key] {
+                    arguments.append("fill: rgb(\"\(fill)\")")
+                }
+                cells.append("table.cell(\(arguments.joined(separator: ", ")))\(content)")
             }
             guard !cells.isEmpty else { continue }
             lines.append(r < header ? "  table.header(\(cells.joined(separator: ", "))),"
@@ -245,12 +299,16 @@ enum PDFImportEmitter {
     /// occupied in the source cell, capped to the cell's own width, so a
     /// photo column keeps its pictures at their original size instead of
     /// overflowing the column.
-    private static func cell(_ text: String, images: [PDFCellImage], cellWidth: CGFloat?) -> String {
-        "[\(cellBody(text, images: images, cellWidth: cellWidth))]"
+    private static func cell(_ text: String, spans: [PDFStyledSpan]? = nil,
+                             images: [PDFCellImage], cellWidth: CGFloat?,
+                             defaultFont: String? = nil) -> String {
+        "[\(cellBody(text, spans: spans, images: images, cellWidth: cellWidth, defaultFont: defaultFont))]"
     }
 
-    private static func cellBody(_ text: String, images: [PDFCellImage], cellWidth: CGFloat?) -> String {
-        let escaped = escapeMarkup(text, atLineStart: false)
+    private static func cellBody(_ text: String, spans: [PDFStyledSpan]? = nil,
+                                 images: [PDFCellImage], cellWidth: CGFloat?,
+                                 defaultFont: String? = nil) -> String {
+        let escaped = renderSpans(spans, plain: text, atLineStart: false, defaultFont: defaultFont)
         let drawn = images.compactMap { image -> DrawnPicture? in
             guard let path = image.relativePath else { return nil }
             return DrawnPicture(path: path, rect: image.rect, aboveText: image.aboveText)
@@ -447,6 +505,9 @@ enum PDFImportEmitter {
         } else if document.hasPageNumbers {
             furniture += ", numbering: \"1\""
         }
+        if let margins = document.margins {
+            furniture += ", margin: (top: \(formatPoints(margins.top)), bottom: \(formatPoints(margins.bottom)), left: \(formatPoints(margins.left)), right: \(formatPoints(margins.right)))"
+        }
         if let paper = papers.first(where: { abs($0.1.width - portrait.width) < 4 && abs($0.1.height - portrait.height) < 4 }) {
             return "#set page(paper: \"\(paper.0)\"\(flipped)\(furniture))"
         }
@@ -515,7 +576,7 @@ enum PDFImportEmitter {
     /// styled content; inside a colour, `#text(fill: …)[…]` accepts
     /// scripts. A monospace span keeps its text raw (only its own brackets
     /// are literal), so it is always the innermost layer.
-    static func renderSpans(_ spans: [PDFStyledSpan]?, plain: String, atLineStart: Bool, dropBold: Bool = false) -> String {
+    static func renderSpans(_ spans: [PDFStyledSpan]?, plain: String, atLineStart: Bool, dropBold: Bool = false, defaultFont: String? = nil) -> String {
         guard let spans, !spans.isEmpty else { return escapeMarkup(plain, atLineStart: atLineStart) }
         var out = ""
         for (index, span) in spans.enumerated() {
@@ -549,14 +610,20 @@ enum PDFImportEmitter {
                 body = lead + fence + content + fence + trail
             } else {
                 body = escapeMarkup(content, atLineStart: atLineStart && index == 0 && lead.isEmpty)
-                if span.isBold, !dropBold { body = "*" + body + "*" }
-                if span.isItalic { body = "_" + body + "_" }
-                if span.script == .raised { body = "#super[" + body + "]" }
-                if span.script == .lowered { body = "#sub[" + body + "]" }
+                if !body.trimmingCharacters(in: .whitespaces).isEmpty {
+                    if span.isBold, !dropBold { body = "*" + body + "*" }
+                    if span.isItalic { body = "_" + body + "_" }
+                    if span.script == .raised { body = "#super[" + body + "]" }
+                    if span.script == .lowered { body = "#sub[" + body + "]" }
+                }
                 body = lead + body + trail
             }
-            if let color = span.color, !content.isEmpty { body = "#text(fill: rgb(\"\(color)\"))[" + body + "]" }
-            if let link = span.link, !content.isEmpty { body = "#link(\"\(escapeString(link))\")[" + body + "]" }
+            let hasVisible = !body.trimmingCharacters(in: .whitespaces).isEmpty
+            if let color = span.color, hasVisible { body = "#text(fill: rgb(\"\(color)\"))[" + body + "]" }
+            if let font = span.fontName, !font.isEmpty, !span.isMonospace, font != defaultFont, hasVisible {
+                body = "#text(font: \"\(escapeString(font))\")[" + body + "]"
+            }
+            if let link = span.link, hasVisible { body = "#link(\"\(escapeString(link))\")[" + body + "]" }
             out += body
         }
         // A styled first span would swallow the line-start escape, and a

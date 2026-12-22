@@ -21,11 +21,26 @@ enum PDFLatticeTables {
         /// Extent along the line, in points.
         var start: CGFloat
         var end: CGFloat
+        /// Stroke width in points, when known from the content stream.
+        var strokeWidth: CGFloat = 0
+        /// Stroke colour ("#RRGGBB"), nil for black or unknown.
+        var color: String? = nil
+    }
+
+    struct PaintedRect: Sendable, Equatable {
+        enum Style: Sendable, Equatable { case filled, stroked }
+        var style: Style
+        var rect: CGRect
+        var color: String?
+        var strokeWidth: CGFloat
     }
 
     struct Rulings {
         var horizontal: [Line] = []
         var vertical: [Line] = []
+        /// Filled rectangles captured from the page content stream (used for
+        /// table cell shading and paragraph background fills).
+        var fills: [PaintedRect] = []
         var isEmpty: Bool { horizontal.isEmpty || vertical.isEmpty }
     }
 
@@ -57,11 +72,29 @@ enum PDFLatticeTables {
             }
             if !covered { v.append(b) }
         }
-        return Rulings(horizontal: h, vertical: v)
+        return Rulings(horizontal: h, vertical: v, fills: vector.fills)
     }
 
-    /// Extracts thin horizontal and vertical rules directly from PDF vector
-    /// path operators (`re`, `m`, `l`, `h`, `f`, `F`, `f*`, `S`, `s`).
+    /// Returns the dominant non-white fill colour ("#RRGGBB") covering at
+    /// least 60% of `rect`, or `nil` when none qualifies.
+    static func backgroundFill(for rect: CGRect, in fills: [PaintedRect]) -> String? {
+        let area = rect.width * rect.height
+        guard area > 0 else { return nil }
+        var best: (color: String, coverage: CGFloat)?
+        for fill in fills where fill.style == .filled && fill.rect.width > 3 && fill.rect.height > 3 {
+            guard let color = fill.color, color != "#FFFFFF" else { continue }
+            let overlap = fill.rect.intersection(rect)
+            guard !overlap.isNull else { continue }
+            let coverage = (overlap.width * overlap.height) / area
+            if coverage >= 0.6, coverage > (best?.coverage ?? 0) {
+                best = (color, coverage)
+            }
+        }
+        return best?.color
+    }
+
+    /// Extracts thin horizontal/vertical rules and filled background rects
+    /// directly from PDF vector path and colour operators.
     private static func vectorRulings(page: PDFPage) -> Rulings {
         guard let pageRef = page.pageRef else { return Rulings() }
         let content = CGPDFContentStreamCreateWithPage(pageRef)
@@ -74,15 +107,30 @@ enum PDFLatticeTables {
         CGPDFOperatorTableSetCallback(table, "q", pathOpSave)
         CGPDFOperatorTableSetCallback(table, "Q", pathOpRestore)
         CGPDFOperatorTableSetCallback(table, "cm", pathOpConcat)
+        CGPDFOperatorTableSetCallback(table, "w", pathOpLineWidth)
+        CGPDFOperatorTableSetCallback(table, "rg", pathOpFillRGB)
+        CGPDFOperatorTableSetCallback(table, "RG", pathOpStrokeRGB)
+        CGPDFOperatorTableSetCallback(table, "g", pathOpFillGray)
+        CGPDFOperatorTableSetCallback(table, "G", pathOpStrokeGray)
+        CGPDFOperatorTableSetCallback(table, "k", pathOpFillCMYK)
+        CGPDFOperatorTableSetCallback(table, "K", pathOpStrokeCMYK)
+        CGPDFOperatorTableSetCallback(table, "sc", pathOpFillSC)
+        CGPDFOperatorTableSetCallback(table, "scn", pathOpFillSC)
+        CGPDFOperatorTableSetCallback(table, "SC", pathOpStrokeSC)
+        CGPDFOperatorTableSetCallback(table, "SCN", pathOpStrokeSC)
         CGPDFOperatorTableSetCallback(table, "re", pathOpRect)
         CGPDFOperatorTableSetCallback(table, "m", pathOpMoveTo)
         CGPDFOperatorTableSetCallback(table, "l", pathOpLineTo)
         CGPDFOperatorTableSetCallback(table, "h", pathOpClosePath)
-        CGPDFOperatorTableSetCallback(table, "f", pathOpPaint)
-        CGPDFOperatorTableSetCallback(table, "F", pathOpPaint)
-        CGPDFOperatorTableSetCallback(table, "f*", pathOpPaint)
-        CGPDFOperatorTableSetCallback(table, "S", pathOpPaint)
-        CGPDFOperatorTableSetCallback(table, "s", pathOpPaint)
+        CGPDFOperatorTableSetCallback(table, "f", pathOpFill)
+        CGPDFOperatorTableSetCallback(table, "F", pathOpFill)
+        CGPDFOperatorTableSetCallback(table, "f*", pathOpFill)
+        CGPDFOperatorTableSetCallback(table, "S", pathOpStroke)
+        CGPDFOperatorTableSetCallback(table, "s", pathOpStroke)
+        CGPDFOperatorTableSetCallback(table, "B", pathOpFillAndStroke)
+        CGPDFOperatorTableSetCallback(table, "B*", pathOpFillAndStroke)
+        CGPDFOperatorTableSetCallback(table, "b", pathOpFillAndStroke)
+        CGPDFOperatorTableSetCallback(table, "b*", pathOpFillAndStroke)
 
         let scanner = CGPDFScannerCreate(content, table, Unmanaged.passUnretained(state).toOpaque())
         CGPDFScannerScan(scanner)
@@ -90,14 +138,22 @@ enum PDFLatticeTables {
 
         var h: [Line] = []
         var v: [Line] = []
-        for rect in state.rects {
+        var fills: [PaintedRect] = []
+        for path in state.paths {
+            let rect = path.rect
             if rect.height <= 3.0 && rect.width >= 15 {
-                h.append(Line(position: rect.midY, start: rect.minX, end: rect.maxX))
+                let width = path.style == .filled ? rect.height : path.strokeWidth
+                h.append(Line(position: rect.midY, start: rect.minX, end: rect.maxX,
+                              strokeWidth: width, color: path.color))
             } else if rect.width <= 3.0 && rect.height >= 10 {
-                v.append(Line(position: rect.midX, start: rect.minY, end: rect.maxY))
+                let width = path.style == .filled ? rect.width : path.strokeWidth
+                v.append(Line(position: rect.midX, start: rect.minY, end: rect.maxY,
+                              strokeWidth: width, color: path.color))
+            } else if path.style == .filled && rect.width > 3.0 && rect.height > 3.0 {
+                fills.append(path)
             }
         }
-        return Rulings(horizontal: h, vertical: v)
+        return Rulings(horizontal: h, vertical: v, fills: fills)
     }
 
     private static func bitmapRulings(page: PDFPage, displaySize: CGSize) -> Rulings {
@@ -287,7 +343,8 @@ enum PDFLatticeTables {
                 continue
             }
             if let table = compactAndBuild(rooms: clusterRooms, grid: grid, runs: runs,
-                                           images: images, consumed: &consumed) {
+                                           images: images, fills: rulings.fills,
+                                           rulings: rulings, consumed: &consumed) {
                 regions.append(table)
             }
         }
@@ -477,6 +534,8 @@ enum PDFLatticeTables {
 
     private static func compactAndBuild(rooms roomsIn: [Room], grid: Grid, runs: [PDFTextRun],
                                         images: [PDFImagePlacement],
+                                        fills: [PaintedRect] = [],
+                                        rulings: Rulings = Rulings(),
                                         consumed: inout Set<Int>) -> PDFRegion? {
         var rooms = roomsIn
         var bandBounds = Set<Int>(), colBounds = Set<Int>()
@@ -591,21 +650,61 @@ enum PDFLatticeTables {
         }
 
         var tableGrid = Array(repeating: Array(repeating: "", count: colCount), count: rowCount)
+        var cellSpans: [String: [PDFStyledSpan]] = [:]
         var spans: [PDFCellSpan] = []
         var headerBold = true
         var headerHasText = false
 
         for (i, room) in localRooms.enumerated() {
             let words = roomRunIndices[i].map { runs[$0] }
+            let orderedWords: [PDFTextRun]
             let lines: [String]
             if words.allSatisfy({ $0.textOrder != nil }) {
-                lines = words.sorted { $0.textOrder! < $1.textOrder! }.map(\.text)
+                orderedWords = words.sorted { $0.textOrder! < $1.textOrder! }
+                lines = orderedWords.map(\.text)
             } else {
-                lines = PDFLayoutAnalyzer.groupIntoRows(words).map { row in
+                let grouped = PDFLayoutAnalyzer.groupIntoRows(words)
+                orderedWords = grouped.flatMap { row in row.members.map { words[$0] } }
+                lines = grouped.map { row in
                     row.members.map { words[$0].text }.joined(separator: " ")
                 }
             }
-            tableGrid[room.r0][room.c0] = PDFLayoutAnalyzer.joinLines(lines)
+            let plainText = PDFLayoutAnalyzer.joinLines(lines)
+            tableGrid[room.r0][room.c0] = plainText
+            if orderedWords.contains(where: \.hasStyle) {
+                var built: [PDFStyledSpan] = []
+                for (wIdx, word) in orderedWords.enumerated() {
+                    let trimmed = word.text
+                        .replacingOccurrences(of: "\u{FFFC}", with: "")
+                        .replacingOccurrences(of: "\u{FFFE}", with: "")
+                        .replacingOccurrences(of: "\u{FFFF}", with: "")
+                        .trimmingCharacters(in: .whitespaces)
+                    guard !trimmed.isEmpty else { continue }
+                    var span = PDFStyledSpan(text: trimmed)
+                    span.isBold = word.isBold
+                    span.isItalic = word.isItalic
+                    span.isMonospace = word.isMonospace
+                    span.script = word.script
+                    span.color = word.color
+                    span.fontName = word.fontName
+                    span.link = word.link
+                    let space = !built.isEmpty && wIdx > 0 ? " " : ""
+                    if let last = built.last, last.sameStyle(as: span) {
+                        built[built.count - 1].text += space + trimmed
+                    } else {
+                        span.text = space + trimmed
+                        built.append(span)
+                    }
+                }
+                if built.contains(where: { !$0.isPlain }) {
+                    let joined = built.map(\.text).joined()
+                    let normJoined = joined.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                    let normPlain = plainText.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                    if normJoined == normPlain {
+                        cellSpans["\(room.r0),\(room.c0)"] = built
+                    }
+                }
+            }
             let rowSpan = room.r1 - room.r0
             let colSpan = room.c1 - room.c0
             if rowSpan > 1 || colSpan > 1 {
@@ -662,7 +761,44 @@ enum PDFLatticeTables {
         table.spans = spans.sorted { ($0.row, $0.column) < ($1.row, $1.column) }
         table.cellImages = cellImages
         table.columnEdges = localColXs
+        table.rowEdges = localRowYs
+        if !cellSpans.isEmpty { table.cellSpans = cellSpans }
         table.isComplex = false
+
+        // Match filled background rectangles to cells.
+        if !fills.isEmpty {
+            var cellFills: [String: String] = [:]
+            for (i, room) in localRooms.enumerated() {
+                if let fill = backgroundFill(for: cellRects[i], in: fills) {
+                    cellFills["\(room.r0),\(room.c0)"] = fill
+                }
+            }
+            if !cellFills.isEmpty { table.cellFills = cellFills }
+        }
+
+        // Measure dominant border stroke width and colour from rules inside this table.
+        let expanded = rect.insetBy(dx: -2, dy: -2)
+        let matchingH = rulings.horizontal.filter {
+            $0.position >= expanded.minY && $0.position <= expanded.maxY
+                && $0.end >= expanded.minX && $0.start <= expanded.maxX
+        }
+        let matchingV = rulings.vertical.filter {
+            $0.position >= expanded.minX && $0.position <= expanded.maxX
+                && $0.end >= expanded.minY && $0.start <= expanded.maxY
+        }
+        let allRules = matchingH + matchingV
+        let widths = allRules.map(\.strokeWidth).filter { $0 > 0.05 && $0 <= 3.0 }.sorted()
+        if !widths.isEmpty {
+            table.borderWidth = widths[widths.count / 2]
+        }
+        var colorCounts: [String: Int] = [:]
+        for rule in allRules {
+            colorCounts[rule.color ?? "#000000", default: 0] += 1
+        }
+        if let dominant = colorCounts.max(by: { $0.value < $1.value })?.key, dominant != "#000000" {
+            table.borderColor = dominant
+        }
+
         return PDFRegion(kind: .table(table), rect: rect)
     }
 
@@ -698,7 +834,9 @@ enum PDFLatticeTables {
             previous = row.rect
         }
         let codeLike = lines.filter { $0.range(of: #"[{}\[\];=]|":\s|^\s*(GET|POST|PUT|DELETE|PATCH|HEAD) \S"#, options: .regularExpression) != nil }.count
-        guard lines.count >= 2, codeLike * 10 >= lines.count * 3 else { return nil }
+        let monoCount = words.filter(\.isMonospace).count
+        let mostlyMonospace = monoCount * 2 >= words.count
+        guard lines.count >= 2, (codeLike * 10 >= lines.count * 3 || mostlyMonospace) else { return nil }
 
         consumed.formUnion(inside)
         let text = lines.joined(separator: "\n")
@@ -712,19 +850,29 @@ enum PDFLatticeTables {
 // MARK: - Content stream path scanner
 
 private final class PathScanState {
+    struct GraphicsState {
+        var ctm: CGAffineTransform
+        var fillColor: String?
+        var strokeColor: String?
+        var lineWidth: CGFloat
+    }
+
     var ctm = CGAffineTransform.identity
-    var stack: [CGAffineTransform] = []
+    var fillColor: String? = nil
+    var strokeColor: String? = nil
+    var lineWidth: CGFloat = 0.5
+    var stack: [GraphicsState] = []
     var display: CGAffineTransform
     var pendingRect: CGRect?
     var pathStart: CGPoint?
     var pathEnd: CGPoint?
-    var rects: [CGRect] = []
+    var paths: [PDFLatticeTables.PaintedRect] = []
 
     init(display: CGAffineTransform) {
         self.display = display
     }
 
-    func flushPath() {
+    func flushPath(fill: Bool, stroke: Bool) {
         let rawRect: CGRect?
         if let r = pendingRect {
             rawRect = r
@@ -754,8 +902,17 @@ private final class PathScanState {
               let maxX = displayed.map(\.x).max(),
               let maxY = displayed.map(\.y).max() else { return }
         let displayRect = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY).standardized
-        if displayRect.width > 0.5 || displayRect.height > 0.5 {
-            rects.append(displayRect)
+        guard displayRect.width > 0.5 || displayRect.height > 0.5 else { return }
+
+        let scale = max(hypot(ctm.a, ctm.b), hypot(ctm.c, ctm.d))
+        let displayWidth = lineWidth * (scale > 0.01 ? scale : 1)
+        if fill {
+            paths.append(PDFLatticeTables.PaintedRect(style: .filled, rect: displayRect,
+                                                      color: fillColor, strokeWidth: 0))
+        }
+        if stroke {
+            paths.append(PDFLatticeTables.PaintedRect(style: .stroked, rect: displayRect,
+                                                      color: strokeColor, strokeWidth: displayWidth))
         }
     }
 }
@@ -776,14 +933,30 @@ private func pathPopNumbers(_ scanner: CGPDFScannerRef, _ count: Int) -> [CGFloa
     return values
 }
 
+private func rgbToHex(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> String? {
+    let ri = max(0, min(255, Int(r * 255 + 0.5)))
+    let gi = max(0, min(255, Int(g * 255 + 0.5)))
+    let bi = max(0, min(255, Int(b * 255 + 0.5)))
+    if ri == 0 && gi == 0 && bi == 0 { return nil }
+    return String(format: "#%02X%02X%02X", ri, gi, bi)
+}
+
+private func cmykToHex(_ c: CGFloat, _ m: CGFloat, _ y: CGFloat, _ k: CGFloat) -> String? {
+    rgbToHex((1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k))
+}
+
 private func pathOpSave(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
     guard let state = pathState(info) else { return }
-    state.stack.append(state.ctm)
+    state.stack.append(PathScanState.GraphicsState(ctm: state.ctm, fillColor: state.fillColor,
+                                                   strokeColor: state.strokeColor, lineWidth: state.lineWidth))
 }
 
 private func pathOpRestore(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
     guard let state = pathState(info), let prev = state.stack.popLast() else { return }
-    state.ctm = prev
+    state.ctm = prev.ctm
+    state.fillColor = prev.fillColor
+    state.strokeColor = prev.strokeColor
+    state.lineWidth = prev.lineWidth
 }
 
 private func pathOpConcat(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
@@ -791,6 +964,71 @@ private func pathOpConcat(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPo
     let v = pathPopNumbers(scanner, 6)
     let m = CGAffineTransform(a: v[0], b: v[1], c: v[2], d: v[3], tx: v[4], ty: v[5])
     state.ctm = m.concatenating(state.ctm)
+}
+
+private func pathOpLineWidth(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
+    guard let state = pathState(info), let w = pathPopNumber(scanner) else { return }
+    state.lineWidth = max(0, w)
+}
+
+private func pathOpFillRGB(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
+    guard let state = pathState(info) else { return }
+    let v = pathPopNumbers(scanner, 3)
+    state.fillColor = rgbToHex(v[0], v[1], v[2])
+}
+
+private func pathOpStrokeRGB(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
+    guard let state = pathState(info) else { return }
+    let v = pathPopNumbers(scanner, 3)
+    state.strokeColor = rgbToHex(v[0], v[1], v[2])
+}
+
+private func pathOpFillGray(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
+    guard let state = pathState(info), let g = pathPopNumber(scanner) else { return }
+    state.fillColor = rgbToHex(g, g, g)
+}
+
+private func pathOpStrokeGray(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
+    guard let state = pathState(info), let g = pathPopNumber(scanner) else { return }
+    state.strokeColor = rgbToHex(g, g, g)
+}
+
+private func pathOpFillCMYK(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
+    guard let state = pathState(info) else { return }
+    let v = pathPopNumbers(scanner, 4)
+    state.fillColor = cmykToHex(v[0], v[1], v[2], v[3])
+}
+
+private func pathOpStrokeCMYK(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
+    guard let state = pathState(info) else { return }
+    let v = pathPopNumbers(scanner, 4)
+    state.strokeColor = cmykToHex(v[0], v[1], v[2], v[3])
+}
+
+private func pathOpFillSC(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
+    guard let state = pathState(info) else { return }
+    var nums: [CGFloat] = []
+    while let n = pathPopNumber(scanner) { nums.append(n) }
+    nums.reverse()
+    switch nums.count {
+    case 1: state.fillColor = rgbToHex(nums[0], nums[0], nums[0])
+    case 3: state.fillColor = rgbToHex(nums[0], nums[1], nums[2])
+    case 4: state.fillColor = cmykToHex(nums[0], nums[1], nums[2], nums[3])
+    default: break
+    }
+}
+
+private func pathOpStrokeSC(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
+    guard let state = pathState(info) else { return }
+    var nums: [CGFloat] = []
+    while let n = pathPopNumber(scanner) { nums.append(n) }
+    nums.reverse()
+    switch nums.count {
+    case 1: state.strokeColor = rgbToHex(nums[0], nums[0], nums[0])
+    case 3: state.strokeColor = rgbToHex(nums[0], nums[1], nums[2])
+    case 4: state.strokeColor = cmykToHex(nums[0], nums[1], nums[2], nums[3])
+    default: break
+    }
 }
 
 private func pathOpRect(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
@@ -817,7 +1055,17 @@ private func pathOpClosePath(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRa
     if state.pathEnd == nil { state.pathEnd = state.pathStart }
 }
 
-private func pathOpPaint(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
+private func pathOpFill(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
     guard let state = pathState(info) else { return }
-    state.flushPath()
+    state.flushPath(fill: true, stroke: false)
+}
+
+private func pathOpStroke(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
+    guard let state = pathState(info) else { return }
+    state.flushPath(fill: false, stroke: true)
+}
+
+private func pathOpFillAndStroke(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?) {
+    guard let state = pathState(info) else { return }
+    state.flushPath(fill: true, stroke: true)
 }

@@ -32,11 +32,23 @@ struct PDFMarginText: Sendable, Equatable, Codable {
     }
 }
 
+struct PDFPageMargins: Sendable, Equatable, Codable {
+    var top: CGFloat
+    var bottom: CGFloat
+    var left: CGFloat
+    var right: CGFloat
+}
+
 struct PDFImportedDocument: Sendable, Equatable, Codable {
     var sourceName: String = ""
     var pages: [PDFImportedPage] = []
     /// Dominant body font size across the document, in points.
     var bodyFontSize: CGFloat = 11
+    /// Dominant body font family across the document (subset prefix and
+    /// style suffixes stripped), when detected from the text layer.
+    var bodyFontName: String? = nil
+    /// Measured page margins (points), when inferred from body ink bounds.
+    var margins: PDFPageMargins? = nil
     /// Text repeating in the top margin band on most pages (running head).
     /// `nil` when no stable head was found.
     var runningHeader: PDFMarginText? = nil
@@ -84,6 +96,9 @@ struct PDFImportedBlock: Sendable, Equatable, Codable {
     /// Emitters use the plain text instead when this is `nil` or its
     /// concatenation disagrees with it.
     var spans: [PDFStyledSpan]? = nil
+    /// Non-white background shading behind this block ("#RRGGBB"), when a
+    /// filled rectangle covers at least 60% of the block's bounds.
+    var backgroundColor: String? = nil
 }
 
 /// One styled piece of a block's text. The concatenation of the `text`s
@@ -101,9 +116,11 @@ struct PDFStyledSpan: Sendable, Equatable, Codable {
     var color: String? = nil
     /// Link target (absolute URL), when this span sits inside a link.
     var link: String? = nil
+    /// Font family name (normalized), when known.
+    var fontName: String? = nil
 
     var isPlain: Bool {
-        !isBold && !isItalic && !isMonospace && script == .none && color == nil && link == nil
+        !isBold && !isItalic && !isMonospace && script == .none && color == nil && link == nil && fontName == nil
     }
 }
 
@@ -117,6 +134,7 @@ extension PDFStyledSpan {
     func sameStyle(as other: PDFStyledSpan) -> Bool {
         isBold == other.isBold && isItalic == other.isItalic && isMonospace == other.isMonospace
             && script == other.script && color == other.color && link == other.link
+            && fontName == other.fontName
     }
 }
 
@@ -180,6 +198,18 @@ struct PDFTableData: Sendable, Equatable, Codable {
     /// Column boundaries in points (ruled tables), used to join a table
     /// that continues on the next page.
     var columnEdges: [CGFloat] = []
+    /// Row boundaries in display-space points (top-down).
+    var rowEdges: [CGFloat] = []
+    /// Per-cell background fill colour as "#RRGGBB", keyed by "row,column".
+    var cellFills: [String: String]? = nil
+    /// Per-cell styled text spans, keyed by "row,column". When present, the
+    /// emitter renders inline bold, italic, colour, font and link styling
+    /// inside the cell instead of plain text.
+    var cellSpans: [String: [PDFStyledSpan]]? = nil
+    /// Dominant stroke width (points) of the table's drawn borders.
+    var borderWidth: CGFloat? = nil
+    /// Dominant stroke colour ("#RRGGBB") of the table's drawn borders.
+    var borderColor: String? = nil
     /// Pictures that sit inside a cell (photo columns). Keyed by the cell's
     /// top-left grid position, so a picture travels with its text.
     var cellImages: [PDFCellImage] = []
@@ -353,6 +383,8 @@ struct PDFTextRun: Sendable, Equatable {
     var script: PDFSpanScript = .none
     /// Foreground colour as "#RRGGBB", nil when black.
     var color: String? = nil
+    /// Font family name (subset prefix and style suffixes stripped).
+    var fontName: String? = nil
     /// Link target URL, when this run sits inside a link annotation.
     var link: String? = nil
     /// Marked-content role from the content stream ("header"/"footer"),

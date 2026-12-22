@@ -177,4 +177,119 @@ final class PDFImportStyleTests: XCTestCase {
         XCTAssertTrue(setup.contains("#text(size: 16pt)[*Standard Operating Procedure*]"), setup)
         XCTAssertTrue(setup.contains("Document ID: SOP-001"), setup)
     }
+
+    func testTableCellFillsBordersAndSpansEmit() {
+        var table = PDFTableData(
+            rows: [["Header", "Value"], ["Row", "42"]],
+            headerRows: 1
+        )
+        table.cellFills = ["0,0": "#2BA8DF", "0,1": "#2BA8DF"]
+        table.borderWidth = 1.0
+        table.borderColor = "#333333"
+        table.cellSpans = [
+            "0,0": [PDFStyledSpan(text: "Header", isBold: true, color: "#FFFFFF")],
+        ]
+        let out = PDFImportEmitter.typstTable(
+            table,
+            rect: CGRect(x: 50, y: 500, width: 400, height: 60),
+            contentWidth: 500
+        )
+        XCTAssertTrue(out.contains("stroke: 1pt + rgb(\"#333333\")"), out)
+        XCTAssertTrue(out.contains("table.cell(fill: rgb(\"#2BA8DF\"))[#text(fill: rgb(\"#FFFFFF\"))[*Header*]]"), out)
+        XCTAssertTrue(out.contains("table.cell(fill: rgb(\"#2BA8DF\"))[Value]"), out)
+        XCTAssertTrue(out.contains("[Row], [42]"), out)
+    }
+
+    func testSpannedTableEmitsCellFillsAndBorderStyle() {
+        var table = PDFTableData(
+            rows: [["Title", ""], ["A", "B"]],
+            headerRows: 1
+        )
+        table.spans = [PDFCellSpan(row: 0, column: 0, rowSpan: 1, columnSpan: 2)]
+        table.cellFills = ["0,0": "#B4C5E7"]
+        table.borderWidth = 0.5
+        let out = PDFImportEmitter.typstTable(
+            table,
+            rect: CGRect(x: 50, y: 500, width: 400, height: 60),
+            contentWidth: 500
+        )
+        XCTAssertTrue(out.contains("stroke: 0.5pt"), out)
+        XCTAssertTrue(out.contains("table.cell(x: 0, y: 0, colspan: 2, fill: rgb(\"#B4C5E7\"))[Title]"), out)
+    }
+
+    func testBackgroundFillThresholdAndWhiteFilter() {
+        let cell = CGRect(x: 100, y: 100, width: 100, height: 20)
+        let whiteFill = PDFLatticeTables.PaintedRect(
+            style: .filled, rect: cell, color: "#FFFFFF", strokeWidth: 0
+        )
+        XCTAssertNil(PDFLatticeTables.backgroundFill(for: cell, in: [whiteFill]))
+
+        let partialFill = PDFLatticeTables.PaintedRect(
+            style: .filled, rect: CGRect(x: 100, y: 100, width: 40, height: 20), color: "#E0E8F0", strokeWidth: 0
+        )
+        XCTAssertNil(PDFLatticeTables.backgroundFill(for: cell, in: [partialFill]))
+
+        let coveringFill = PDFLatticeTables.PaintedRect(
+            style: .filled, rect: CGRect(x: 100, y: 100, width: 95, height: 20), color: "#6DCFF5", strokeWidth: 0
+        )
+        XCTAssertEqual(PDFLatticeTables.backgroundFill(for: cell, in: [whiteFill, coveringFill]), "#6DCFF5")
+    }
+
+    func testNormalizedFontFamily() {
+        XCTAssertEqual(PDFPageExtractor.normalizedFontFamily("ABCDEF+Arial-BoldMT"), "Arial")
+        XCTAssertEqual(PDFPageExtractor.normalizedFontFamily("TimesNewRomanPS-ItalicMT"), "Times New Roman")
+        XCTAssertEqual(PDFPageExtractor.normalizedFontFamily("RZHVFT+NewCM10-Regular-Identity-H"), "New Computer Modern")
+        XCTAssertEqual(PDFPageExtractor.normalizedFontFamily("CourierNewPSMT"), "Courier New")
+        XCTAssertNil(PDFPageExtractor.normalizedFontFamily("  "))
+    }
+
+    func testDocumentFontMarginsAndParagraphShadingEmit() {
+        var doc = PDFImportedDocument(sourceName: "styled.pdf")
+        doc.bodyFontSize = 10
+        doc.bodyFontName = "Arial"
+        doc.margins = PDFPageMargins(top: 50, bottom: 54, left: 40, right: 40)
+        var block = PDFImportedBlock(
+            kind: .paragraph,
+            rect: CGRect(x: 40, y: 700, width: 500, height: 30),
+            content: .text("Note: shaded text.")
+        )
+        block.backgroundColor = "#F0F4FA"
+        block.spans = [
+            PDFStyledSpan(text: "Note:", isBold: true, fontName: "Georgia"),
+            PDFStyledSpan(text: " shaded text.", fontName: "Arial"),
+        ]
+        doc.pages = [PDFImportedPage(index: 0, size: CGSize(width: 595.28, height: 841.89), blocks: [block])]
+        let typst = PDFImportEmitter.typst(doc)
+        XCTAssertTrue(typst.contains("#set text(font: \"Arial\", size: 10pt)"), typst)
+        XCTAssertTrue(typst.contains("margin: (top: 50pt, bottom: 54pt, left: 40pt, right: 40pt)"), typst)
+        XCTAssertTrue(typst.contains("#block(fill: rgb(\"#F0F4FA\"), inset: 6pt, width: 100%)["), typst)
+        XCTAssertTrue(typst.contains("#text(font: \"Georgia\")[*Note:*]"), typst)
+        XCTAssertFalse(typst.contains("#text(font: \"Arial\")"), typst)
+    }
+
+    func testMonospaceFramedCodeRecognizedWithoutPunctuation() {
+        typealias Line = PDFLatticeTables.Line
+        let rulings = PDFLatticeTables.Rulings(
+            horizontal: [Line(position: 200, start: 50, end: 350), Line(position: 140, start: 50, end: 350)],
+            vertical: [Line(position: 50, start: 140, end: 200), Line(position: 350, start: 140, end: 200)]
+        )
+        var line1 = PDFTextRun(text: "select id name", rect: CGRect(x: 60, y: 175, width: 120, height: 10), fontSize: 10)
+        line1.isMonospace = true
+        var line2 = PDFTextRun(text: "from users", rect: CGRect(x: 60, y: 155, width: 90, height: 10), fontSize: 10)
+        line2.isMonospace = true
+        let detection = PDFLatticeTables.tables(from: rulings, runs: [line1, line2])
+        XCTAssertEqual(detection.regions.count, 1)
+        if case .block(let block) = detection.regions[0].kind {
+            XCTAssertEqual(block.kind, .code(language: nil))
+        } else {
+            XCTFail("Expected monospace framed block to be detected as code, got \(detection.regions[0].kind)")
+        }
+    }
+
+    func testObjectPlaceholderSpanDoesNotEmitEmptyBoldStars() {
+        let spans = [PDFStyledSpan(text: "\u{FFFC}", isBold: true, color: "#FF0000")]
+        let out = PDFImportEmitter.renderSpans(spans, plain: "\u{FFFC}", atLineStart: false)
+        XCTAssertEqual(out, "")
+        XCTAssertFalse(out.contains("**"))
+    }
 }

@@ -60,12 +60,12 @@ struct SourceControlSidebarView: View {
     @Binding var selectedFile: URL?
     let projectRoot: URL
     let isLoading: Bool
-    let availableHeight: CGFloat
+    let bodyHeight: CGFloat
+    @Binding var isExpanded: Bool
     @EnvironmentObject private var themeManager: ThemeManager
     /// Every open document with unsaved edits, across all windows.
     @ObservedObject private var openDocumentRegistry = OpenDocumentRegistry.shared
 
-    @State private var isExpanded = true
     @State private var graphExpanded = true
     @State private var graphHasExpandedCommit = false
     @State private var treeMode = true
@@ -121,11 +121,6 @@ struct SourceControlSidebarView: View {
         return openDocumentRegistry.dirtyPaths(in: root)
     }
 
-    /// Fixed chrome is about 190 pt; keep at least four change rows visible.
-    private var panelHeight: CGFloat {
-        min(460, max(280, availableHeight * 0.5))
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -150,7 +145,7 @@ struct SourceControlSidebarView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: panelHeight - 34)
+                .frame(height: max(0, bodyHeight))
                 .clipped()
             }
         }
@@ -213,7 +208,7 @@ struct SourceControlSidebarView: View {
             actionsMenu
         }
         .padding(.horizontal, 12)
-        .frame(height: 34)
+        .frame(height: SidebarSectionLayout.sourceControlHeaderHeight)
         .background(themeManager.sidebarHeaderBackground)
     }
 
@@ -358,12 +353,14 @@ struct SourceControlSidebarView: View {
             Divider()
             graphHeader
             if graphExpanded {
+                let desiredGraphHeight: CGFloat = graphHasExpandedCommit ? 170 : 92
+                let maxGraphHeight = max(48, bodyHeight * 0.38)
                 GitGraphView(
                     manager: manager,
                     actions: graphActions,
                     onHasExpandedChange: { graphHasExpandedCommit = $0 }
                 )
-                .frame(height: graphHasExpandedCommit ? 170 : 92)
+                .frame(height: min(desiredGraphHeight, maxGraphHeight))
             }
         }
     }

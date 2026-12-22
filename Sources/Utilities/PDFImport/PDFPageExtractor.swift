@@ -54,6 +54,8 @@ enum PDFPageExtractor {
         var scriptRaised = false
         /// Foreground colour as "#RRGGBB", nil when black or unknown.
         var color: String? = nil
+        /// Normalized font family name, nil when unknown.
+        var fontName: String? = nil
         /// Link target URL, when the word sits in a link annotation.
         var link: String? = nil
         /// Marked-content pagination role ("header"/"footer") from the
@@ -146,21 +148,30 @@ enum PDFPageExtractor {
                     let fonts = attributed.map { fontsUsed(in: $0, range: wordRange) } ?? []
                     let primary = fonts.max { $0.count < $1.count }?.font
                     var traits = fontTraits(primary)
-                    if !traits.bold, !traits.italic, !traits.monospace, !streamFonts.isEmpty {
-                        // The attributed string lost the traits (a substitute
-                        // font): ask the content stream which font drew over
-                        // this word's x-span and re-derive traits from the
-                        // real embedded name ("NewCM10-Bold" etc.).
-                        if let name = PDFLegacyFonts.fontName(overX: rect.minX, width: rect.width,
-                                                              baseline: rect.midY,
-                                                              tolerance: max(3, rect.height / 2),
-                                                              in: streamFonts) {
-                            let realTraits = fontTraits(name: name)
+                    var resolvedFontName = primary?.fontName
+                    if !streamFonts.isEmpty,
+                       let streamName = PDFLegacyFonts.fontName(overX: rect.minX, width: rect.width,
+                                                                baseline: rect.midY,
+                                                                tolerance: max(3, rect.height / 2),
+                                                                in: streamFonts) {
+                        if !traits.bold, !traits.italic, !traits.monospace {
+                            // The attributed string lost the traits (a substitute
+                            // font): ask the content stream which font drew over
+                            // this word's x-span and re-derive traits from the
+                            // real embedded name.
+                            let realTraits = fontTraits(name: streamName)
                             if realTraits.bold || realTraits.italic || realTraits.monospace {
                                 traits = realTraits
                             }
                         }
+                        if resolvedFontName == nil || resolvedFontName?.isEmpty == true {
+                            resolvedFontName = streamName
+                        } else if let primaryName = resolvedFontName,
+                                  primaryName.lowercased().contains("helvetica") || primaryName.lowercased().contains("lastresort") {
+                            resolvedFontName = streamName
+                        }
                     }
+                    let fontFamily = normalizedFontFamily(resolvedFontName)
                     // Marked-content pagination role: the authoritative
                     // header/footer tag from the content stream — the same
                     // markers a PDF exporter consumes to tag furniture.
@@ -204,15 +215,15 @@ enum PDFPageExtractor {
                                            fontSize: wordSize,
                                            isBold: traits.bold, isItalic: traits.italic,
                                            isMath: mathChars * 2 >= max(scalars.count, 1), order: wordRange.location,
-                                           isMonospace: traits.monospace, color: color, link: link,
-                                           artifact: artifact))
+                                           isMonospace: traits.monospace, color: color, fontName: fontFamily,
+                                           link: link, artifact: artifact))
                         words.append(Glyph(text: tail, rect: tailRect,
                                            fontSize: max(fragment.fontSize, wordSize * 0.55),
                                            isBold: traits.bold, isItalic: traits.italic,
                                            isMath: mathChars * 2 >= max(scalars.count, 1), order: wordRange.location,
                                            isMonospace: traits.monospace,
                                            isScript: true, scriptRaised: raised,
-                                           color: color, link: link, artifact: artifact))
+                                           color: color, fontName: fontFamily, link: link, artifact: artifact))
                         continue
                     }
 
@@ -225,8 +236,8 @@ enum PDFPageExtractor {
                                        fontSize: wordSize,
                                        isBold: traits.bold, isItalic: traits.italic,
                                        isMath: mathChars * 2 >= max(scalars.count, 1), order: wordRange.location,
-                                       isMonospace: traits.monospace, color: color, link: link,
-                                       artifact: artifact))
+                                       isMonospace: traits.monospace, color: color, fontName: fontFamily,
+                                       link: link, artifact: artifact))
                 }
             }
         }
@@ -371,6 +382,83 @@ enum PDFPageExtractor {
             traits.monospace = traits.monospace || symbolic.contains(.monoSpace)
         }
         return traits
+    }
+
+    /// Normalizes a PDF embedded font name into a clean family name.
+    ///
+    /// Strips 6-letter subset prefixes (`ABCDEF+Arial-BoldMT`), encoding
+    /// suffixes (`-Identity-H`), and weight/style suffixes so documents map
+    /// cleanly to system/Typst font families.
+    static func normalizedFontFamily(_ rawName: String?) -> String? {
+        guard var name = rawName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
+            return nil
+        }
+        // Strip PDF subset prefix ("ABCDEF+FontName").
+        if let plus = name.firstIndex(of: "+") {
+            name = String(name[name.index(after: plus)...])
+        }
+        // Strip trailing encoding suffix.
+        for suffix in ["-Identity-H", "-Identity-V", "-WinAnsi", "-MacRoman", "-H", "-V"] {
+            if name.hasSuffix(suffix) { name.removeLast(suffix.count) }
+        }
+        // Strip PostScript weight/style suffix after '-' or ','.
+        if let sep = name.firstIndex(where: { $0 == "-" || $0 == "," }) {
+            let base = String(name[..<sep])
+            if !base.isEmpty { name = base }
+        }
+        // Normalize common PostScript base names.
+        let lower = name.lowercased()
+        let aliases: [(prefix: String, family: String)] = [
+            ("timesnewroman", "Times New Roman"),
+            ("times", "Times New Roman"),
+            ("arial", "Arial"),
+            ("helvetica", "Helvetica"),
+            ("calibri", "Calibri"),
+            ("cambria", "Cambria"),
+            ("georgia", "Georgia"),
+            ("verdana", "Verdana"),
+            ("tahoma", "Tahoma"),
+            ("trebuchet", "Trebuchet MS"),
+            ("garamond", "Garamond"),
+            ("palatino", "Palatino"),
+            ("couriernew", "Courier New"),
+            ("courier", "Courier New"),
+            ("consolas", "Consolas"),
+            ("menlo", "Menlo"),
+            ("dejavusans", "DejaVu Sans"),
+            ("dejavuserif", "DejaVu Serif"),
+            ("dejavusansmono", "DejaVu Sans Mono"),
+            ("liberationsans", "Liberation Sans"),
+            ("liberationserif", "Liberation Serif"),
+            ("newcm", "New Computer Modern"),
+            ("lmroman", "Latin Modern Roman"),
+            ("lmsans", "Latin Modern Sans"),
+            ("cmr", "New Computer Modern"),
+            ("cmbx", "New Computer Modern"),
+            ("cmti", "New Computer Modern"),
+            ("cmsl", "New Computer Modern"),
+            ("cmss", "Latin Modern Sans"),
+            ("cmtt", "DejaVu Sans Mono"),
+            ("inter", "Inter"),
+            ("roboto", "Roboto"),
+            ("opensans", "Open Sans"),
+            ("lato", "Lato"),
+            ("sourcesans", "Source Sans 3"),
+            ("sourceserif", "Source Serif 4"),
+            ("notosans", "Noto Sans"),
+            ("notoserif", "Noto Serif"),
+            ("aptos", "Aptos"),
+            ("segoeui", "Segoe UI"),
+        ]
+        for alias in aliases where lower.hasPrefix(alias.prefix) {
+            return alias.family
+        }
+        // Strip trailing MT / PSMT / PS markers if no alias matched.
+        for suffix in ["PSMT", "MT", "PS"] where name.hasSuffix(suffix) && name.count > suffix.count + 2 {
+            name.removeLast(suffix.count)
+            break
+        }
+        return name.isEmpty ? nil : name
     }
 
     /// Traits from a font name alone: the embedded names a content stream
@@ -558,6 +646,7 @@ enum PDFPageExtractor {
                 && lastWord.isItalic == word.isItalic
                 && lastWord.isMonospace == word.isMonospace
                 && lastWord.color == word.color
+                && lastWord.fontName == word.fontName
                 && lastWord.link == word.link
                 && lastWord.artifact == word.artifact {
                 groups[groups.count - 1].append(word)
@@ -601,6 +690,12 @@ enum PDFPageExtractor {
         let colors = words.compactMap(\.color)
         if colors.count * 2 > words.count, let first = colors.first {
             run.color = first
+        }
+        let families = words.compactMap(\.fontName)
+        if !families.isEmpty {
+            var counts: [String: Int] = [:]
+            for family in families { counts[family, default: 0] += 1 }
+            run.fontName = counts.max(by: { $0.value < $1.value })?.key
         }
         run.link = words.first(where: { $0.link != nil })?.link
         run.artifact = words.first(where: { $0.artifact != nil })?.artifact

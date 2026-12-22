@@ -1436,6 +1436,7 @@ enum PDFLayoutAnalyzer {
             plain.isMonospace = piece.run.isMonospace
             plain.script = piece.run.script
             plain.color = piece.run.color
+            plain.fontName = piece.run.fontName
             plain.link = piece.run.link
             if let last = spans.last, last.sameStyle(as: plain) {
                 spans[spans.count - 1].text += (piece.spaceBefore ? " " : "") + piece.text
@@ -1648,6 +1649,17 @@ enum PDFLayoutAnalyzer {
     /// The size most body characters are set in. Only prose-length runs
     /// vote: a page of small-type chart cells must not redefine "body" and
     /// turn every real paragraph into a heading.
+    /// Dominant non-monospace font family across the document, weighted by
+    /// character count.
+    static func bodyFontName(_ runs: [PDFTextRun]) -> String? {
+        var counts: [String: Int] = [:]
+        for run in runs where !run.isMonospace {
+            guard let name = run.fontName, !name.isEmpty else { continue }
+            counts[name, default: 0] += run.text.count
+        }
+        return counts.max(by: { $0.value < $1.value })?.key
+    }
+
     static func bodyFontSize(_ runs: [PDFTextRun]) -> CGFloat {
         let prose = runs.filter { $0.text.count >= 25 }
         let voters = prose.reduce(0) { $0 + $1.text.count } >= 200 ? prose : runs

@@ -4,8 +4,9 @@ import AppKit
 struct ErrorPanelView: View {
     @ObservedObject var compiler: TypstCompiler
     @ObservedObject var editorController: EditorController
+    @Binding var isExpanded: Bool
+    var bodyHeight: CGFloat? = nil
     @EnvironmentObject var themeManager: ThemeManager
-    @State private var isExpanded: Bool = true
     @State private var showAllErrors: Bool = false
 
     /// Problems that stop the compiler itself (typst missing, watch crashed…).
@@ -90,51 +91,50 @@ struct ErrorPanelView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .frame(height: SidebarSectionLayout.issuesHeaderHeight)
             .background(themeManager.sidebarHeaderBackground)
             
-            // Error List (Inline - limit to first few)
+            // Error List
             if isExpanded {
-                if let problem = compilerProblem {
-                    CompilerProblemRow(message: problem)
-                        .environmentObject(themeManager)
-                        .padding(8)
-                } else if compiler.errors.isEmpty {
-                    HStack {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundColor(.green)
-                        Text("No issues")
-                            .foregroundColor(themeManager.secondaryTextColor)
-                            .font(.caption)
-                    }
-                    .padding()
-                } else {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(Array(compiler.errors.prefix(5))) { error in
-                                ErrorRowView(
-                                    error: error,
-                                    editorController: editorController,
-                                    documentName: documentName
-                                )
+                Group {
+                    if let problem = compilerProblem {
+                        ScrollView {
+                            CompilerProblemRow(message: problem)
                                 .environmentObject(themeManager)
-                            }
-                            
-                            if compiler.errors.count > 5 {
-                                Button(action: { showAllErrors = true }) {
-                                    Text("Show \(compiler.errors.count - 5) more...")
-                                        .font(.caption)
-                                        .foregroundColor(themeManager.accentColor)
-                                        .padding(.vertical, 4)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .buttonStyle(.plain)
-                            }
+                                .padding(8)
                         }
-                        .padding(8)
+                    } else if compiler.errors.isEmpty {
+                        VStack {
+                            HStack {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundColor(.green)
+                                Text("No issues")
+                                    .foregroundColor(themeManager.secondaryTextColor)
+                                    .font(.caption)
+                            }
+                            .padding()
+                            Spacer(minLength: 0)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .center)
+                    } else {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(compiler.errors) { error in
+                                    ErrorRowView(
+                                        error: error,
+                                        editorController: editorController,
+                                        documentName: documentName
+                                    )
+                                    .environmentObject(themeManager)
+                                }
+                            }
+                            .padding(8)
+                        }
                     }
-                    .frame(maxHeight: 280)
                 }
+                .frame(maxWidth: .infinity, alignment: .top)
+                .modifier(IssuesBodyHeightModifier(height: bodyHeight))
+                .clipped()
             }
         }
         .sheet(isPresented: $showAllErrors) {
@@ -183,6 +183,18 @@ struct ErrorPanelView: View {
             .joined(separator: "\n")
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+}
+
+private struct IssuesBodyHeightModifier: ViewModifier {
+    let height: CGFloat?
+
+    func body(content: Content) -> some View {
+        if let height {
+            content.frame(height: max(0, height), alignment: .top)
+        } else {
+            content.frame(maxHeight: 280)
+        }
     }
 }
 

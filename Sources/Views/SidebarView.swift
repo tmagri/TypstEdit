@@ -619,6 +619,35 @@ struct SidebarView: View {
     @StateObject private var findReplace = ProjectFindReplaceModel()
     @State private var showFindInProject = false
 
+    // Persisted section proportions (weights) and collapse states.
+    @AppStorage("sidebarFilesWeight") private var filesWeight: Double = SidebarSectionLayout.defaultFiles
+    @AppStorage("sidebarSourceControlWeight") private var sourceControlWeight: Double = SidebarSectionLayout.defaultSourceControl
+    @AppStorage("sidebarIssuesWeight") private var issuesWeight: Double = SidebarSectionLayout.defaultIssues
+    @AppStorage("sidebarSourceControlExpanded") private var isSourceControlExpanded: Bool = true
+    @AppStorage("sidebarIssuesExpanded") private var isIssuesExpanded: Bool = true
+    @State private var dragStartLayout: SidebarSectionLayout?
+    @State private var dragStartHeights: SidebarSectionLayout.Heights?
+
+    private var sectionLayout: SidebarSectionLayout {
+        SidebarSectionLayout(
+            filesWeight: filesWeight,
+            sourceControlWeight: sourceControlWeight,
+            issuesWeight: issuesWeight
+        )
+    }
+
+    private func applySectionLayout(_ layout: SidebarSectionLayout) {
+        filesWeight = layout.filesWeight
+        sourceControlWeight = layout.sourceControlWeight
+        issuesWeight = layout.issuesWeight
+    }
+
+    private func resetSectionLayout() {
+        withAnimation(.easeInOut(duration: 0.15)) {
+            applySectionLayout(.default)
+        }
+    }
+
     private var visibility: SidebarVisibility {
         generalSettings.sidebarVisibility(chatEnabled: false)
     }
@@ -675,7 +704,6 @@ struct SidebarView: View {
     }
 
     var body: some View {
-        GeometryReader { geometry in
         VStack(spacing: 0) {
             
             // Mode Selector — colour-coded tabs: orange for Projects,
@@ -689,9 +717,25 @@ struct SidebarView: View {
                     .padding(.top, 10)
             }
             
-            if visibility.resolvedBrowserMode(sidebarMode) == 0 {
-                // Header & File Tree
-                VStack(alignment: .leading, spacing: 0) {
+            GeometryReader { geometry in
+                let isProjectsMode = visibility.resolvedBrowserMode(sidebarMode) == 0
+                let isNotebooksMode = visibility.resolvedBrowserMode(sidebarMode) == 1
+                let showsSC = isProjectsMode && sourceControlRoot != nil
+                let showsIssues = visibility.showsIssues
+                let heights = sectionLayout.allocate(
+                    availableHeight: geometry.size.height,
+                    showsSourceControl: showsSC,
+                    isSourceControlExpanded: isSourceControlExpanded,
+                    showsIssues: showsIssues,
+                    isIssuesExpanded: isIssuesExpanded
+                )
+                let canResizeUpperVsIssues = showsIssues && isIssuesExpanded
+                let upperIsSourceControl = showsSC && isSourceControlExpanded
+
+                VStack(spacing: 0) {
+                    if isProjectsMode {
+                        // Header & File Tree
+                        VStack(alignment: .leading, spacing: 0) {
                     if let folderName = model.currentFolder?.lastPathComponent {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -901,37 +945,95 @@ struct SidebarView: View {
                     )
                     .environmentObject(themeManager)
                 }
+                } // Close Files VStack
+                .frame(height: heights.files)
+                .clipped()
 
                 if let root = sourceControlRoot {
-                    Divider()
+                    SidebarResizeDivider(
+                        isInteractive: isSourceControlExpanded,
+                        onDragChanged: { delta in
+                            if dragStartLayout == nil {
+                                dragStartLayout = sectionLayout
+                                dragStartHeights = heights
+                            }
+                            guard let startLayout = dragStartLayout,
+                                  let startHeights = dragStartHeights else { return }
+                            applySectionLayout(
+                                startLayout.resizedFilesVsSourceControl(
+                                    delta: delta,
+                                    startHeights: startHeights,
+                                    showsIssues: showsIssues,
+                                    isIssuesExpanded: isIssuesExpanded
+                                )
+                            )
+                        },
+                        onDragEnded: {
+                            dragStartLayout = nil
+                            dragStartHeights = nil
+                        },
+                        onReset: resetSectionLayout
+                    )
+                    .environmentObject(themeManager)
+
                     // `.id(root)` intentionally resets the commit message,
-                    // dialogs, and collapse state when another project opens.
+                    // dialogs, and graph state when another project opens.
                     SourceControlSidebarView(
                         manager: sourceControl, editorController: editorController,
                         selectedFile: $selectedFile, projectRoot: root,
                         isLoading: sourceControlLoadingRoot == root
                             || sourceControl.projectRoot != root.standardizedFileURL,
-                        availableHeight: geometry.size.height
+                        bodyHeight: heights.sourceControlBody,
+                        isExpanded: $isSourceControlExpanded
                     )
                     .id(root)
                 }
-            } // Close VStack
-            } else if visibility.resolvedBrowserMode(sidebarMode) == 1 {
+            } else if isNotebooksMode {
                 NotebookSidebarView(selectedFile: $selectedFile)
                     .environmentObject(themeManager)
+                    .frame(height: heights.files)
+                    .clipped()
             }
             
-            if visibility.showsIssues {
-                Divider()
-                    .background(themeManager.secondaryTextColor.opacity(0.3))
+            if showsIssues {
+                SidebarResizeDivider(
+                    isInteractive: canResizeUpperVsIssues && (isProjectsMode || isNotebooksMode),
+                    onDragChanged: { delta in
+                        if dragStartLayout == nil {
+                            dragStartLayout = sectionLayout
+                            dragStartHeights = heights
+                        }
+                        guard let startLayout = dragStartLayout,
+                              let startHeights = dragStartHeights else { return }
+                        applySectionLayout(
+                            startLayout.resizedUpperVsIssues(
+                                delta: delta,
+                                upperIsSourceControl: upperIsSourceControl,
+                                startHeights: startHeights
+                            )
+                        )
+                    },
+                    onDragEnded: {
+                        dragStartLayout = nil
+                        dragStartHeights = nil
+                    },
+                    onReset: resetSectionLayout
+                )
+                .environmentObject(themeManager)
 
                 // Error Panel. When hidden, `compiler.errors` still updates,
                 // so the panel shows current issues as soon as it returns.
-                ErrorPanelView(compiler: compiler, editorController: editorController)
-                    .environmentObject(themeManager)
+                ErrorPanelView(
+                    compiler: compiler,
+                    editorController: editorController,
+                    isExpanded: $isIssuesExpanded,
+                    bodyHeight: heights.issuesBody
+                )
+                .environmentObject(themeManager)
             }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            }
         }
         .task(id: sourceControlRoot) {
             let root = sourceControlRoot
