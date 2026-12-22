@@ -67,6 +67,7 @@ struct SourceControlSidebarView: View {
 
     @State private var isExpanded = true
     @State private var graphExpanded = true
+    @State private var graphHasExpandedCommit = false
     @State private var treeMode = true
     @State private var message = ""
     @State private var confirmation: GitConfirmation?
@@ -357,8 +358,12 @@ struct SourceControlSidebarView: View {
             Divider()
             graphHeader
             if graphExpanded {
-                GitGraphView(manager: manager, actions: graphActions)
-                    .frame(height: 92)
+                GitGraphView(
+                    manager: manager,
+                    actions: graphActions,
+                    onHasExpandedChange: { graphHasExpandedCommit = $0 }
+                )
+                .frame(height: graphHasExpandedCommit ? 170 : 92)
             }
         }
     }
@@ -717,7 +722,18 @@ struct SourceControlSidebarView: View {
             onCreateBranchHere: { commit in nameSheet = .createBranch(atCommit: commit.id) },
             onCreateTagHere: { commit in nameSheet = .createTag(atCommit: commit.id) },
             onCherryPick: cherryPick,
-            onRevert: { commit in confirmation = .revert(commit) }
+            onRevert: { commit in confirmation = .revert(commit) },
+            onOpenCommitFileDiff: { commit, file in
+                if let root = manager.repositoryRoot {
+                    GitDiffPreviewWindow.open(
+                        manager: manager,
+                        commit: commit,
+                        file: file,
+                        repository: root,
+                        themeManager: themeManager
+                    )
+                }
+            }
         )
     }
 

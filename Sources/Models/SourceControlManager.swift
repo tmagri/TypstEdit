@@ -84,6 +84,18 @@ struct GitCommit: Identifiable, Sendable {
     var isHead: Bool = false
 }
 
+/// One file changed by a historical commit, as reported by `git diff-tree --name-status`.
+struct GitCommitFileChange: Identifiable, Hashable, Sendable {
+    /// Path relative to the repository root (the new path for renames/copies).
+    var path: String
+    /// Original path for renames and copies, relative to the repository root.
+    var originalPath: String?
+    /// Single status letter: `A`, `M`, `D`, `R`, `C`, `T`, etc.
+    var status: String
+
+    var id: String { "\(status):\(originalPath ?? ""):\(path)" }
+}
+
 struct GitBranch: Identifiable, Sendable {
     var id: String
     var name: String
@@ -663,6 +675,34 @@ enum GitOutputParser {
             stashes.append(GitStash(id: id, index: index, message: String(fields[2]), date: date))
         }
         return stashes
+    }
+
+    /// Parses `git diff-tree --no-commit-id --root -m --first-parent --name-status -r --find-renames -z <commit>`.
+    static func parseCommitFiles(_ data: Data) -> [GitCommitFileChange] {
+        let records = nulRecords(data)
+        var files: [GitCommitFileChange] = []
+        var index = 0
+        while index < records.count {
+            let statusToken = records[index].trimmingCharacters(in: .whitespacesAndNewlines)
+            index += 1
+            guard let first = statusToken.first else { continue }
+            let letter = String(first)
+            if letter == "R" || letter == "C" {
+                guard index + 1 < records.count else { break }
+                let oldPath = records[index]
+                let newPath = records[index + 1]
+                index += 2
+                guard !newPath.isEmpty else { continue }
+                files.append(GitCommitFileChange(path: newPath, originalPath: oldPath, status: letter))
+            } else {
+                guard index < records.count else { break }
+                let path = records[index]
+                index += 1
+                guard !path.isEmpty else { continue }
+                files.append(GitCommitFileChange(path: path, originalPath: nil, status: letter))
+            }
+        }
+        return files
     }
 
     /// Parses newline-separated commit ids (`git rev-list` output).
@@ -1638,6 +1678,49 @@ final class SourceControlManager: ObservableObject {
                 output = try await runner.run(base + ["--"] + [change.path], in: root).stdout
             }
         }
+        if output.count > limit {
+            let text = String(decoding: output.prefix(limit), as: UTF8.self)
+            return text + "\n… diff truncated (\(output.count) bytes total)\n"
+        }
+        return String(decoding: output, as: UTF8.self)
+    }
+
+    /// Files changed by a historical commit (relative to its first parent, or
+    /// the empty tree for a root commit).
+    func files(in commit: GitCommit) async throws -> [GitCommitFileChange] {
+        guard let root = repositoryRoot else { throw GitError.notARepository }
+        let commitID = commit.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !commitID.isEmpty, !commitID.hasPrefix("-") else {
+            throw GitError.invalidInput("Invalid commit.")
+        }
+        let result = try await runner.run(
+            ["diff-tree", "--no-commit-id", "--root", "-m", "--first-parent",
+             "--name-status", "-r", "--find-renames", "-z", commitID],
+            in: root
+        )
+        return GitOutputParser.parseCommitFiles(result.stdout)
+    }
+
+    /// Unified diff for a single file changed in a historical commit.
+    func diff(for file: GitCommitFileChange, in commit: GitCommit) async throws -> String {
+        guard let root = repositoryRoot else { throw GitError.notARepository }
+        let commitID = commit.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !commitID.isEmpty, !commitID.hasPrefix("-") else {
+            throw GitError.invalidInput("Invalid commit.")
+        }
+        var paths = [file.path]
+        if let original = file.originalPath, original != file.path {
+            paths.append(original)
+        }
+        let result = try await runner.run(
+            GitRunner.literalPathArguments
+                + ["diff-tree", "-p", "--no-commit-id", "--root", "-m", "--first-parent",
+                   "--no-color", "--no-ext-diff", "--find-renames", "--no-relative",
+                   commitID, "--"] + paths,
+            in: root
+        )
+        let output = result.stdout
+        let limit = maxDiffBytes
         if output.count > limit {
             let text = String(decoding: output.prefix(limit), as: UTF8.self)
             return text + "\n… diff truncated (\(output.count) bytes total)\n"

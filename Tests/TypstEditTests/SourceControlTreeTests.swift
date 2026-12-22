@@ -146,4 +146,18 @@ final class SourceControlTreeTests: XCTestCase {
         XCTAssertEqual(GitSyncBadge.label(ahead: 0, behind: 2), "↓2 ↑0")
         XCTAssertEqual(GitSyncBadge.label(ahead: 5, behind: 3), "↓3 ↑5")
     }
+
+    // MARK: Commit file parsing
+
+    func testParseCommitFilesHandlesAddedModifiedDeletedAndRenamed() {
+        let raw = "A\0new.typ\0M\0dir/edit me.typ\0D\0old.typ\0R100\0before.typ\0after.typ\0C085\0src.typ\0copy.typ\0"
+        let parsed = GitOutputParser.parseCommitFiles(Data(raw.utf8))
+        XCTAssertEqual(parsed, [
+            GitCommitFileChange(path: "new.typ", originalPath: nil, status: "A"),
+            GitCommitFileChange(path: "dir/edit me.typ", originalPath: nil, status: "M"),
+            GitCommitFileChange(path: "old.typ", originalPath: nil, status: "D"),
+            GitCommitFileChange(path: "after.typ", originalPath: "before.typ", status: "R"),
+            GitCommitFileChange(path: "copy.typ", originalPath: "src.typ", status: "C"),
+        ])
+    }
 }

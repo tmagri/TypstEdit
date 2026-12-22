@@ -66,12 +66,55 @@ struct GitDiffLine: Identifiable {
     }
 }
 
-/// A read-only, unified diff. It compares Git's index and saved working-tree
-/// bytes; it never substitutes an unsaved editor buffer for either side.
+/// What a diff preview window compares.
+enum GitDiffTarget {
+    case workingTree(change: GitChange, group: GitChangeGroup)
+    case commitFile(commit: GitCommit, file: GitCommitFileChange)
+
+    var title: String {
+        switch self {
+        case .workingTree(let change, _):
+            return change.path
+        case .commitFile(_, let file):
+            return file.path
+        }
+    }
+
+    var windowTitle: String {
+        switch self {
+        case .workingTree(let change, _):
+            return change.path
+        case .commitFile(let commit, let file):
+            return "\(file.path) (\(commit.shortHash))"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .workingTree(_, let group):
+            return group == .staged ? "Staged changes · HEAD → Index" : "Saved changes · Index → Working Tree"
+        case .commitFile(let commit, let file):
+            let renameNote = file.originalPath.map { "Renamed from \($0) · " } ?? ""
+            return "\(renameNote)\(commit.shortHash) · \(commit.subject)"
+        }
+    }
+
+    var footer: String {
+        switch self {
+        case .workingTree:
+            return "Diffs show saved files only. Binary changes appear as a Git summary."
+        case .commitFile:
+            return "Commit diffs are read-only. Binary changes appear as a Git summary."
+        }
+    }
+}
+
+/// A read-only, unified diff. For working-tree changes it compares Git's index
+/// and saved working-tree bytes; for historical commits it shows the diff for
+/// a single file in that commit.
 struct GitDiffPreviewView: View {
     @ObservedObject var manager: SourceControlManager
-    let change: GitChange
-    let group: GitChangeGroup
+    let target: GitDiffTarget
     let repository: URL
     @EnvironmentObject private var themeManager: ThemeManager
     @Environment(\.dismiss) private var dismiss
@@ -83,6 +126,24 @@ struct GitDiffPreviewView: View {
     /// The window this view is hosted in (set by `WindowAccessor` below), so
     /// Close works both in a standalone preview window and in a sheet.
     @State private var hostingWindow: NSWindow?
+
+    init(manager: SourceControlManager, change: GitChange, group: GitChangeGroup, repository: URL) {
+        self.manager = manager
+        self.target = .workingTree(change: change, group: group)
+        self.repository = repository
+    }
+
+    init(manager: SourceControlManager, commit: GitCommit, file: GitCommitFileChange, repository: URL) {
+        self.manager = manager
+        self.target = .commitFile(commit: commit, file: file)
+        self.repository = repository
+    }
+
+    init(manager: SourceControlManager, target: GitDiffTarget, repository: URL) {
+        self.manager = manager
+        self.target = target
+        self.repository = repository
+    }
 
     private let previewLineLimit = 3000
 
@@ -105,10 +166,12 @@ struct GitDiffPreviewView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(change.path).font(.headline).textSelection(.enabled)
-                    Text(group == .staged ? "Staged changes · HEAD → Index" : "Saved changes · Index → Working Tree")
+                    Text(target.title).font(.headline).textSelection(.enabled)
+                    Text(target.subtitle)
                         .font(.caption)
                         .foregroundColor(themeManager.secondaryTextColor)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
                 Spacer()
                 Toggle(isOn: $wrapText) {
@@ -135,7 +198,7 @@ struct GitDiffPreviewView: View {
             Divider()
             content
             Divider()
-            Text("Diffs show saved files only. Binary changes appear as a Git summary.")
+            Text(target.footer)
                 .font(.caption)
                 .foregroundColor(themeManager.secondaryTextColor)
                 .padding(12)
@@ -242,7 +305,13 @@ struct GitDiffPreviewView: View {
             return
         }
         do {
-            let result = try await manager.diff(for: change, group: group)
+            let result: String
+            switch target {
+            case .workingTree(let change, let group):
+                result = try await manager.diff(for: change, group: group)
+            case .commitFile(let commit, let file):
+                result = try await manager.diff(for: file, in: commit)
+            }
             guard !Task.isCancelled else { return }
             guard manager.repositoryRoot == repository else {
                 error = "The repository changed. Close this preview and select the file again."
@@ -275,8 +344,9 @@ struct GitDiffPreviewView: View {
 }
 
 /// Opens the diff preview in its own AppKit window — resizable and full
-/// screen capable — instead of a fixed sheet. Several previews can be open
-/// at once; each closes with the Close button, Escape, or Cmd+W.
+/// screen capable — instead of a fixed sheet. Each project window reuses a
+/// single diff preview window (keyed by its `SourceControlManager`).
+/// It closes with the Close button, Escape, or Cmd+W.
 @MainActor
 enum GitDiffPreviewWindow {
     static func open(
@@ -288,36 +358,61 @@ enum GitDiffPreviewWindow {
     ) {
         GitDiffWindowKeeper.shared.open(
             manager: manager,
-            change: change,
-            group: group,
+            target: .workingTree(change: change, group: group),
+            repository: repository,
+            themeManager: themeManager
+        )
+    }
+
+    static func open(
+        manager: SourceControlManager,
+        commit: GitCommit,
+        file: GitCommitFileChange,
+        repository: URL,
+        themeManager: ThemeManager
+    ) {
+        GitDiffWindowKeeper.shared.open(
+            manager: manager,
+            target: .commitFile(commit: commit, file: file),
             repository: repository,
             themeManager: themeManager
         )
     }
 }
 
-/// Retains visible diff windows and their delegates so they stay alive while
-/// open and are released when closed.
+/// Retains one visible diff window per project window (identified by its
+/// `SourceControlManager`) and its delegate so it stays alive while open and
+/// is released when closed.
 @MainActor
 private final class GitDiffWindowKeeper {
     static let shared = GitDiffWindowKeeper()
-    private var windows: [NSWindow] = []
+    private var windowsByManager: [ObjectIdentifier: NSWindow] = [:]
     private var delegates: [NSWindow: GitDiffWindowDelegate] = [:]
 
     func open(
         manager: SourceControlManager,
-        change: GitChange,
-        group: GitChangeGroup,
+        target: GitDiffTarget,
         repository: URL,
         themeManager: ThemeManager
     ) {
+        let key = ObjectIdentifier(manager)
         let content = GitDiffPreviewView(
             manager: manager,
-            change: change,
-            group: group,
+            target: target,
             repository: repository
         )
         .environmentObject(themeManager)
+
+        if let existing = windowsByManager[key] {
+            existing.title = target.windowTitle
+            existing.contentView = NSHostingView(rootView: content)
+            if existing.isMiniaturized {
+                existing.deminiaturize(nil)
+            }
+            existing.makeKeyAndOrderFront(nil)
+            existing.orderFrontRegardless()
+            return
+        }
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 940, height: 640),
@@ -325,19 +420,21 @@ private final class GitDiffWindowKeeper {
             backing: .buffered,
             defer: false
         )
-        window.title = change.path
-        window.identifier = NSUserInterfaceItemIdentifier("git-diff-preview-\(UUID().uuidString)")
+        window.title = target.windowTitle
+        window.identifier = NSUserInterfaceItemIdentifier("git-diff-preview-\(key.hashValue)")
         window.tabbingMode = .disallowed
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 480, height: 320)
 
-        let delegate = GitDiffWindowDelegate { [weak self] window in
-            self?.windows.removeAll { $0 === window }
-            self?.delegates[window] = nil
+        let delegate = GitDiffWindowDelegate { [weak self] closedWindow in
+            if self?.windowsByManager[key] === closedWindow {
+                self?.windowsByManager[key] = nil
+            }
+            self?.delegates[closedWindow] = nil
         }
         window.delegate = delegate
         delegates[window] = delegate
-        windows.append(window)
+        windowsByManager[key] = window
 
         window.contentView = NSHostingView(rootView: content)
         window.center()

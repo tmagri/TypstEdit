@@ -431,4 +431,39 @@ final class SourceControlHistoryTests: XCTestCase {
         XCTAssertFalse(manager.commits[1].isUnpushed)
         XCTAssertEqual(manager.ahead, 1)
     }
+
+    // MARK: Commit files & diffs
+
+    func testCommitFilesAndDiffForRootAndSubsequentCommits() async throws {
+        let repo = try await ws.makeRepo()
+        try ws.write("hello\n", to: "a.typ", in: repo)
+        try await ws.commitAll("root commit", in: repo)
+
+        try ws.write("hello\nworld\n", to: "a.typ", in: repo)
+        try ws.write("new file\n", to: "b.typ", in: repo)
+        try await ws.commitAll("second commit", in: repo)
+
+        let manager = await ws.makeManager(root: repo)
+        XCTAssertEqual(manager.commits.count, 2)
+
+        let second = manager.commits[0]
+        let root = manager.commits[1]
+
+        // Root commit shows added file and full diff.
+        let rootFiles = try await manager.files(in: root)
+        XCTAssertEqual(rootFiles, [GitCommitFileChange(path: "a.typ", originalPath: nil, status: "A")])
+        let rootDiff = try await manager.diff(for: rootFiles[0], in: root)
+        XCTAssertTrue(rootDiff.contains("+hello"))
+
+        // Second commit shows both modified and added files.
+        let secondFiles = try await manager.files(in: second)
+        XCTAssertEqual(Set(secondFiles), [
+            GitCommitFileChange(path: "a.typ", originalPath: nil, status: "M"),
+            GitCommitFileChange(path: "b.typ", originalPath: nil, status: "A"),
+        ])
+        let aFile = secondFiles.first { $0.path == "a.typ" }!
+        let aDiff = try await manager.diff(for: aFile, in: second)
+        XCTAssertTrue(aDiff.contains("+world"))
+        XCTAssertFalse(aDiff.contains("+new file"))
+    }
 }
