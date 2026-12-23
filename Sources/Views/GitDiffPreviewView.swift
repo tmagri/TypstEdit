@@ -122,7 +122,7 @@ struct GitDiffPreviewView: View {
     @State private var lines: [GitDiffLine] = []
     @State private var error: String?
     /// Wraps long lines to the view's width instead of scrolling horizontally.
-    @State private var wrapText = false
+    @State private var wrapText = true
     /// The window this view is hosted in (set by `WindowAccessor` below), so
     /// Close works both in a standalone preview window and in a sheet.
     @State private var hostingWindow: NSWindow?
@@ -234,19 +234,32 @@ struct GitDiffPreviewView: View {
                     let rowWidth = max(geometry.size.width, contentWidth)
                     // Wrapped text never needs horizontal scrolling; scrolling
                     // both axes at once made wrapped rows measure oddly.
-                    ScrollView(wrapText ? [.vertical] : [.horizontal, .vertical]) {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(lines.prefix(previewLineLimit)) { line in
-                                row(for: line, width: wrapText ? geometry.size.width : rowWidth)
+                    ScrollViewReader { proxy in
+                        ScrollView(wrapText ? [.vertical] : [.horizontal, .vertical]) {
+                            LazyVStack(alignment: .leading, spacing: 0) {
+                                ForEach(lines.prefix(previewLineLimit)) { line in
+                                    if line.id == 0 {
+                                        row(for: line, width: wrapText ? geometry.size.width : rowWidth)
+                                            .id("diff-top")
+                                    } else {
+                                        row(for: line, width: wrapText ? geometry.size.width : rowWidth)
+                                    }
+                                }
+                                if lines.count > previewLineLimit {
+                                    Text("Preview limited to \(previewLineLimit) lines. Use Copy Diff for the full text.")
+                                        .font(.caption)
+                                        .foregroundColor(themeManager.secondaryTextColor)
+                                        .padding(12)
+                                }
                             }
-                            if lines.count > previewLineLimit {
-                                Text("Preview limited to \(previewLineLimit) lines. Use Copy Diff for the full text.")
-                                    .font(.caption)
-                                    .foregroundColor(themeManager.secondaryTextColor)
-                                    .padding(12)
+                            .padding(.vertical, 8)
+                            // Switching axes keeps SwiftUI's scroll offset,
+                            // which lands unwrapped text mid-scroll instead
+                            // of at the left. Reset to the first line.
+                            .onChange(of: wrapText) { _ in
+                                proxy.scrollTo("diff-top", anchor: .topLeading)
                             }
                         }
-                        .padding(.vertical, 8)
                     }
                 }
             }
@@ -271,6 +284,7 @@ struct GitDiffPreviewView: View {
             Text(line.text.isEmpty ? " " : line.text)
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundColor(color(for: line.kind))
+                .multilineTextAlignment(.leading)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 1)
                 // Wrapped rows let the text flow to the next line; unwrapped
