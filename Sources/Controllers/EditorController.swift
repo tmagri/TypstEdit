@@ -4917,6 +4917,10 @@ class EditorController: NSObject, ObservableObject {
         commentItem.target = self
         baseMenu.addItem(commentItem)
 
+        let formatItem = NSMenuItem(title: "Format Document", action: #selector(contextMenuFormatDocument(_:)), keyEquivalent: "")
+        formatItem.target = self
+        baseMenu.addItem(formatItem)
+
         // Send to Calculator — offered when the right-click lands inside a
         // `$ … $` math region of a Typst-capable document.
         if GeneralSettingsManager.shared.showCalculator, isTypstFile,
@@ -5019,6 +5023,10 @@ class EditorController: NSObject, ObservableObject {
 
     @objc func contextMenuToggleLineComment(_ sender: NSMenuItem) {
         toggleLineComment()
+    }
+
+    @objc func contextMenuFormatDocument(_ sender: NSMenuItem) {
+        formatDocument()
     }
 
     @objc func contextMenuSendToCalculator(_ sender: NSMenuItem) {
