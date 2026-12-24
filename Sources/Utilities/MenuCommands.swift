@@ -334,6 +334,12 @@ struct AppMenuCommands: Commands {
             }
             .keyboardShortcut("/", modifiers: [.command, .option])
             .disabled(EditorFileTypes.blockCommentDelimiters(for: editorController.currentFileURL) == nil)
+
+            Button("Format Document") {
+                NotificationCenter.default.post(name: .menuCommand, object: "formatDocument")
+            }
+            .keyboardShortcut("f", modifiers: [.shift, .option])
+            .help("Fixes indentation, trailing whitespace, and excess blank lines.")
             
             Divider()
             

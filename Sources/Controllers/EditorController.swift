@@ -3962,6 +3962,26 @@ class EditorController: NSObject, ObservableObject {
             insertText("\(delimiters.open) \(selectedText) \(delimiters.close)", replacementRange: range)
         }
     }
+
+    func formatDocument() {
+        let original = sourceCode
+        let formatted = DocumentFormatter.format(original, url: currentFileURL)
+        guard formatted != original else {
+            showStatus("Document already formatted", duration: 2)
+            return
+        }
+
+        let currentCursor = selectedRange.location
+        let remappedCursor = DocumentFormatter.remappedCursorOffset(
+            in: original,
+            formatted: formatted,
+            cursorUTF16: currentCursor
+        )
+        let fullRange = NSRange(location: 0, length: (original as NSString).length)
+        let newCursorRange = NSRange(location: remappedCursor, length: 0)
+        insertText(formatted, replacementRange: fullRange, newCursorRange: newCursorRange)
+        showStatus("Formatted document", duration: 2)
+    }
     
     func toggleQuote() {
         let range = selectedRange

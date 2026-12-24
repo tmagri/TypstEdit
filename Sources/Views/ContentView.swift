@@ -2541,6 +2541,7 @@ struct ContentView: View {
         case "toggleSuperscript": editorController.toggleSuperscript()
         case "toggleLineComment": editorController.toggleLineComment()
         case "toggleBlockComment": editorController.toggleBlockComment()
+        case "formatDocument": editorController.formatDocument()
         
         // Lists & Code
         case "toggleBulletList": editorController.toggleBulletList()
