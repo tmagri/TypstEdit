@@ -101,6 +101,38 @@ final class RAGRelevanceTests: XCTestCase {
         XCTAssertEqual(RAGManager.relativePath(of: link.appendingPathComponent("chapters/a.typ"), in: link), "chapters/a.typ")
     }
 
+    // MARK: - Indexed source files
+
+    func testProgrammingAndHardwareDescriptionFilesAreIndexable() {
+        for ext in EditorFileTypes.additionalSourceExtensions {
+            let url = URL(fileURLWithPath: "source.\(ext)")
+            XCTAssertTrue(RAGManager.isIndexableFile(url), url.lastPathComponent)
+            XCTAssertTrue(EditorFileTypes.isEditableTextFile(url), url.lastPathComponent)
+            XCTAssertTrue(ProjectFindReplaceModel.isSearchableText(url), url.lastPathComponent)
+        }
+
+        for name in ["counter.VHDL", "image.png", "archive.zip", "library.a", "object.o", "binary.exe", "terraform.tfvars", "secret.env"] {
+            XCTAssertFalse(RAGManager.isIndexableFile(URL(fileURLWithPath: name)), name)
+        }
+    }
+
+    func testHardwareDescriptionTextIsChunkedWithSourceLines() {
+        let source = """
+        library ieee;
+        use ieee.std_logic_1164.all;
+
+        entity counter is
+        end entity;
+        """
+        let passages = RAGManager.prepareText(
+            Data(source.utf8), ext: "vhdl", fileName: "counter.vhdl", key: "counter.vhdl"
+        )
+        XCTAssertEqual(passages.texts.count, 1)
+        XCTAssertTrue(passages.texts[0].contains("entity counter is"))
+        XCTAssertEqual(passages.startLines, [1])
+        XCTAssertEqual(passages.endLines, [5])
+    }
+
     // MARK: - Exact scoring
 
     func testCosineDistance() throws {

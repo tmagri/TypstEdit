@@ -82,22 +82,9 @@ final class ProjectFindReplaceModel: ObservableObject {
 
     // MARK: - Which files are searched
 
-    /// Text files search opens. Mirrors the sidebar/AI-index extension set:
-    /// typ/note/markdown, the code grammars, and plain text.
-    private nonisolated static let searchableExtensions: Set<String> = {
-        var set = Set<String>()
-        set.formUnion(EditorFileTypes.typstExtensions)
-        set.formUnion(EditorFileTypes.noteExtensions)
-        set.formUnion(EditorFileTypes.markdownExtensions)
-        set.formUnion(EditorFileTypes.pythonExtensions)
-        set.formUnion(EditorFileTypes.plainTextExtensions)
-        // Code files, resolved the same way the editor resolves them, so a
-        // grammar added in EditorFileTypes is searchable here too.
-        for ext in EditorFileTypes.searchableCodeExtensions {
-            set.insert(ext)
-        }
-        return set
-    }()
+    /// Text files search opens. Mirrors the sidebar/AI-index extension set.
+    private nonisolated static let searchableExtensions: Set<String> =
+        EditorFileTypes.searchableTextExtensions
 
     private nonisolated static let extensionlessTextNames: Set<String> = [
         ".gitignore", ".gitattributes", ".gitmodules", ".editorconfig", ".env",

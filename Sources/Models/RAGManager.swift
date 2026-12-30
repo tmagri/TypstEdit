@@ -266,14 +266,8 @@ class RAGManager: ObservableObject {
     /// Source code is included: AI Chat searches the whole project, and the
     /// question "where is this parsed?" is as likely to point at a `.py` or
     /// `.ts` file as at the document. Other binary media stays out.
-    nonisolated static let indexedFileExtensions: Set<String> = [
-        "typ", "md", "markdown", "note", "json", "bib", "txt", "csv", "pdf", "yaml",
-        "yml", "toml", "html", "css", "xml",
-        "py", "js", "jsx", "ts", "tsx", "sh", "bash", "zsh",
-        "c", "h", "cc", "cpp", "hpp", "cs", "java", "kt", "swift", "go",
-        "rs", "rb", "php", "scala", "dart", "lua", "ex", "exs", "hs", "ml",
-        "sql", "zig",
-    ]
+    nonisolated static let indexedFileExtensions: Set<String> =
+        EditorFileTypes.searchableTextExtensions.union(["pdf"])
 
     /// True when editing `url` can change the semantic index.
     nonisolated static func isIndexableFile(_ url: URL) -> Bool {
@@ -1126,7 +1120,7 @@ class RAGManager: ObservableObject {
             }
             
             let ext = fileURL.pathExtension.lowercased()
-            if indexedFileExtensions.contains(ext) {
+            if isIndexableFile(fileURL) {
                 validFiles.append(fileURL)
             }
         }

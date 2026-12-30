@@ -126,6 +126,25 @@ enum EditorFileTypes {
         "dockerfile", "containerfile",
     ]
 
+    /// Text source formats that do not have a tree-sitter grammar in the app.
+    /// They remain editable as text, and are shared by find-in-project and RAG.
+    static let additionalSourceExtensions: Set<String> = [
+        // Hardware description and GPU/shader languages. `.v` is Verilog;
+        // `.sv` and `.svh` are SystemVerilog source and include files.
+        "v", "vhd", "vhdl", "verilog", "sv", "svh",
+        "glsl", "hlsl", "wgsl", "cu", "cuh",
+        // Additional programming and scripting languages.
+        "ada", "adb", "ads", "asm", "s", "bat", "cmd", "ps1", "psm1",
+        "cbl", "cob", "clj", "cljs", "coffee", "cr", "d", "el",
+        "erl", "hrl", "fs", "fsi", "fsx", "groovy", "gradle", "jl", "jq",
+        "lisp", "lsp", "lean", "pas", "pp", "r", "pl", "pm",
+        "re", "rei", "res", "resi", "scm", "ss", "sml", "lhs",
+        "fr", "for", "f90", "f95", "f03", "f08", "tcl", "sol",
+        "vue", "svelte", "proto", "graphql", "gql", "prisma", "nix",
+        // Text source used by build tools, diagrams, and patches.
+        "cmake", "mermaid", "puml", "plantuml", "dot", "diff", "patch",
+    ]
+
     /// Files recognized by name, because they have no reliable extension.
     private static let fileNameTable: [String: Entry] = [
         "Dockerfile": Entry(languageID: "dockerfile", displayName: "Dockerfile"),
@@ -153,6 +172,21 @@ enum EditorFileTypes {
         "txt", "text", "log", "csv", "tsv", "bib", "tex", "sty", "cls",
         "rst", "lyx", "env", "nfo",
     ]
+
+    /// The text formats shared by project search and the semantic index.
+    /// Environment files are excluded because they commonly contain secrets.
+    static let searchableTextExtensions: Set<String> = {
+        var set = Set<String>()
+        set.formUnion(typstExtensions)
+        set.formUnion(noteExtensions)
+        set.formUnion(markdownExtensions)
+        set.formUnion(pythonExtensions)
+        set.formUnion(plainTextExtensions)
+        set.formUnion(searchableCodeExtensions)
+        set.formUnion(additionalSourceExtensions)
+        set.remove("env")
+        return set
+    }()
 
     /// Extensionless dotfiles that are still plain text.
     private static let plainTextFileNames: Set<String> = [
@@ -222,6 +256,7 @@ enum EditorFileTypes {
     static func isEditableTextFile(_ url: URL) -> Bool {
         if isTypstFamily(url) || isMarkdownFile(url) || isPlainTextFile(url) { return true }
         if entry(for: url) != nil { return true }
+        if additionalSourceExtensions.contains(url.pathExtension.lowercased()) { return true }
 
         let ext = url.pathExtension.lowercased()
         guard !ext.isEmpty, let type = UTType(filenameExtension: ext) else { return false }
