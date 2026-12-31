@@ -72,4 +72,39 @@ final class BinaryHexTests: XCTestCase {
         try edited.write(to: url, options: .atomic)
         XCTAssertEqual(try Data(contentsOf: url), original)
     }
+
+    func testStreamReadInPlacePatchAndResize() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("typstedit-stream-\(UUID().uuidString).bin")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let initial = Data((0..<256).map { UInt8($0) })
+        try initial.write(to: url, options: .atomic)
+        XCTAssertEqual(try BinaryFileStream.fileSize(at: url), 256)
+
+        // Read a middle slice and verify baseOffset row formatting
+        let slice = try BinaryFileStream.readChunk(from: url, offset: 64, length: 16)
+        XCTAssertEqual(slice.count, 16)
+        XCTAssertEqual(slice.first, 64)
+        let rows = BinaryHex.rows(slice, baseOffset: 64)
+        XCTAssertEqual(rows.first?.offset, "00000040")
+
+        // In-place same-length patch at offset 64
+        let patched = Data(repeating: 0xAA, count: 16)
+        try BinaryFileStream.writeChunk(to: url, offset: 64, data: patched, originalLength: 16)
+        let afterPatch = try Data(contentsOf: url)
+        XCTAssertEqual(afterPatch.count, 256)
+        XCTAssertEqual(afterPatch[63], 63)
+        XCTAssertEqual(afterPatch[64..<80], patched)
+        XCTAssertEqual(afterPatch[80], 80)
+
+        // Size-changing streamed rewrite (16 bytes -> 4 bytes)
+        let shrunk = Data([0xDE, 0xAD, 0xBE, 0xEF])
+        try BinaryFileStream.writeChunk(to: url, offset: 64, data: shrunk, originalLength: 16)
+        let afterShrink = try Data(contentsOf: url)
+        XCTAssertEqual(afterShrink.count, 244)
+        XCTAssertEqual(afterShrink[63], 63)
+        XCTAssertEqual(afterShrink[64..<68], shrunk)
+        XCTAssertEqual(afterShrink[68], 80)
+    }
 }

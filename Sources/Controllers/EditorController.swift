@@ -924,58 +924,67 @@ class EditorController: NSObject, ObservableObject {
         }
     }
     private var savedContent: String = ""
-    /// Maximum file size whose full hex string is editable inline (256 KB).
-    /// Larger binary files (up to 16 MB) remain viewable in the hex/ASCII table.
-    static let maxInlineEditableBinaryBytes = 256 * 1024
-
-    /// Binary documents use raw bytes rather than `sourceCode`. Keeping this
-    /// separate prevents a hex edit from being written as UTF-8 text.
+    /// Binary documents stream one 64 KB window at a time so arbitrarily large
+    /// files open instantaneously without exhausting RAM.
     @Published var binaryData: Data? {
         didSet {
-            binaryRows = BinaryHex.rows(binaryData ?? Data())
+            binaryRows = BinaryHex.rows(binaryData ?? Data(), baseOffset: binaryWindowOffset)
             recomputeBinaryDirtyState()
         }
     }
     @Published private(set) var binaryRows: [BinaryHex.Row] = []
+    @Published private(set) var binaryFileSize: UInt64 = 0
+    @Published private(set) var binaryWindowOffset: UInt64 = 0
     @Published var binaryHexText: String = "" {
         didSet {
             recomputeBinaryDirtyState()
         }
     }
     @Published var binaryParseError: String?
-    private var savedBinaryData: Data?
+    private var savedBinaryWindowData: Data?
     private var formattedBinaryHexBaseline: String = ""
 
-    var isBinaryInlineEditable: Bool {
-        (binaryData?.count ?? 0) <= Self.maxInlineEditableBinaryBytes
+    var binaryPageSize: Int { BinaryFileStream.pageSize }
+
+    var binaryTotalPages: Int {
+        guard binaryFileSize > 0 else { return 1 }
+        return Int((binaryFileSize + UInt64(binaryPageSize) - 1) / UInt64(binaryPageSize))
+    }
+
+    var binaryCurrentPage: Int {
+        Int(binaryWindowOffset / UInt64(binaryPageSize)) + 1
     }
 
     private func recomputeBinaryDirtyState() {
         guard currentFileType == .binary else { return }
-        let bytesChanged = binaryData != savedBinaryData
-        let textDraftChanged = isBinaryInlineEditable && (binaryHexText != formattedBinaryHexBaseline)
+        let bytesChanged = binaryData != savedBinaryWindowData
+        let textDraftChanged = binaryHexText != formattedBinaryHexBaseline
         hasUnsavedChanges = bytesChanged || textDraftChanged
     }
 
     func clearBinaryDocument() {
-        savedBinaryData = nil
+        savedBinaryWindowData = nil
         formattedBinaryHexBaseline = ""
         binaryParseError = nil
+        binaryFileSize = 0
+        binaryWindowOffset = 0
         binaryData = nil
         binaryRows = []
         binaryHexText = ""
     }
 
-    func loadBinaryDocument(url: URL, data: Data) {
+    func loadBinaryDocument(url: URL, data: Data, totalFileSize: UInt64? = nil, windowOffset: UInt64 = 0) {
         if currentFileURL != url {
             currentFileURL = url
         }
         currentFileType = .binary
         sourceCode = ""
         savedContent = ""
-        savedBinaryData = data
+        binaryFileSize = totalFileSize ?? UInt64(data.count)
+        binaryWindowOffset = windowOffset
+        savedBinaryWindowData = data
         binaryParseError = nil
-        let formatted = data.count <= Self.maxInlineEditableBinaryBytes ? BinaryHex.format(data) : ""
+        let formatted = BinaryHex.format(data)
         formattedBinaryHexBaseline = formatted
         binaryData = data
         binaryHexText = formatted
@@ -984,9 +993,37 @@ class EditorController: NSObject, ObservableObject {
         showStatus("Binary file loaded", duration: 2)
     }
 
+    func loadBinaryWindow(at requestedOffset: UInt64) {
+        guard currentFileType == .binary, let url = currentFileURL else { return }
+        let clampedOffset: UInt64
+        if binaryFileSize == 0 {
+            clampedOffset = 0
+        } else {
+            let maxStart = binaryFileSize > UInt64(binaryPageSize)
+                ? binaryFileSize - UInt64(binaryPageSize)
+                : 0
+            clampedOffset = min(requestedOffset, maxStart)
+        }
+        do {
+            let size = try BinaryFileStream.fileSize(at: url)
+            let chunk = try BinaryFileStream.readChunk(from: url, offset: clampedOffset, length: binaryPageSize)
+            binaryFileSize = size
+            binaryWindowOffset = clampedOffset
+            savedBinaryWindowData = chunk
+            binaryParseError = nil
+            let formatted = BinaryHex.format(chunk)
+            formattedBinaryHexBaseline = formatted
+            binaryData = chunk
+            binaryHexText = formatted
+            hasUnsavedChanges = false
+        } catch {
+            binaryParseError = "Failed to read offset 0x\(String(clampedOffset, radix: 16).uppercased()): \(error.localizedDescription)"
+        }
+    }
+
     func applyBinaryHexText(_ text: String) throws {
         let data = try BinaryHex.parse(text)
-        let formatted = data.count <= Self.maxInlineEditableBinaryBytes ? BinaryHex.format(data) : ""
+        let formatted = BinaryHex.format(data)
         binaryParseError = nil
         formattedBinaryHexBaseline = formatted
         binaryData = data
@@ -996,19 +1033,38 @@ class EditorController: NSObject, ObservableObject {
     /// Ensures any unapplied hex draft in `binaryHexText` is parsed into
     /// `binaryData` before writing to disk on Cmd+S.
     func prepareBinaryDataForSave() throws -> Data {
-        if isBinaryInlineEditable && binaryHexText != formattedBinaryHexBaseline {
+        if binaryHexText != formattedBinaryHexBaseline {
             try applyBinaryHexText(binaryHexText)
         }
         return binaryData ?? Data()
     }
 
-    func syncSavedBinaryContent(_ data: Data) {
-        savedBinaryData = data
-        let formatted = data.count <= Self.maxInlineEditableBinaryBytes ? BinaryHex.format(data) : ""
-        formattedBinaryHexBaseline = formatted
-        if isBinaryInlineEditable {
-            binaryHexText = formatted
+    /// Persists the current binary window back to `url` using constant-memory
+    /// streaming (in-place when length is unchanged, streamed rewrite otherwise).
+    func writeBinaryWindow(to url: URL) throws -> Data {
+        let newData = try prepareBinaryDataForSave()
+        let originalLength = savedBinaryWindowData?.count ?? 0
+        try BinaryFileStream.writeChunk(
+            to: url,
+            offset: binaryWindowOffset,
+            data: newData,
+            originalLength: originalLength
+        )
+        if let updatedSize = try? BinaryFileStream.fileSize(at: url) {
+            binaryFileSize = updatedSize
+        } else {
+            let delta = Int64(newData.count) - Int64(originalLength)
+            binaryFileSize = UInt64(max(0, Int64(binaryFileSize) + delta))
         }
+        syncSavedBinaryContent(newData)
+        return newData
+    }
+
+    func syncSavedBinaryContent(_ data: Data) {
+        savedBinaryWindowData = data
+        let formatted = BinaryHex.format(data)
+        formattedBinaryHexBaseline = formatted
+        binaryHexText = formatted
         binaryParseError = nil
         hasUnsavedChanges = false
     }

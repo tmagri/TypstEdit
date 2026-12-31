@@ -690,8 +690,14 @@ struct ContentView: View {
             // the preview — the "viewer never stays open" loop. Just adopt the
             // new disk state instead.
             if editorController.currentFileType == .binary {
-                if let diskData = try? Data(contentsOf: url),
-                   diskData == editorController.binaryData {
+                if let diskSize = try? BinaryFileStream.fileSize(at: url),
+                   diskSize == editorController.binaryFileSize,
+                   let diskChunk = try? BinaryFileStream.readChunk(
+                       from: url,
+                       offset: editorController.binaryWindowOffset,
+                       length: editorController.binaryPageSize
+                   ),
+                   diskChunk == editorController.binaryData {
                     editorController.noteDiskState(for: url)
                     return
                 }
@@ -1942,8 +1948,6 @@ struct ContentView: View {
         self.loadDocumentContent(url: url, loadID: loadID, recordInRecents: recordInRecents)
     }
 
-    nonisolated private static let maxBinaryViewerBytes = 16 * 1024 * 1024
-
     private func loadDocumentContent(url: URL, loadID: UUID, recordInRecents: Bool) {
         print("[DEBUG] loadFile: Dispatching background read")
         let isKnownText = EditorFileTypes.isEditableTextFile(url)
@@ -1951,28 +1955,30 @@ struct ContentView: View {
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let fileExtension = url.pathExtension.lowercased()
-                if !isKnownText,
-                   let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-                   fileSize > Self.maxBinaryViewerBytes {
-                    DispatchQueue.main.async {
-                        guard self.currentLoadID == loadID else { return }
-                        self.editorController.currentFileURL = url
-                        self.currentPDFURL = nil
-                        self.editorController.showStatus("File exceeds 16 MB binary editor limit; showing preview", duration: 4)
+                let canDetectBinary = !isKnownText && fileExtension != "pdf" && !EditorFileTypes.isImageFile(url)
+                if isKnownBinary || canDetectBinary {
+                    let totalSize = try BinaryFileStream.fileSize(at: url)
+                    let probeData = try BinaryFileStream.readChunk(
+                        from: url,
+                        offset: 0,
+                        length: BinaryFileStream.pageSize
+                    )
+                    if isKnownBinary || !TextFileEncoding.looksLikeText(probeData) {
+                        DispatchQueue.main.async {
+                            guard self.currentLoadID == loadID else { return }
+                            self.editorController.loadBinaryDocument(
+                                url: url,
+                                data: probeData,
+                                totalFileSize: totalSize,
+                                windowOffset: 0
+                            )
+                            self.currentPDFURL = nil
+                            if recordInRecents { self.recordRecent(url) }
+                        }
+                        return
                     }
-                    return
                 }
                 let fileData = try Data(contentsOf: url)
-                let canDetectBinary = !isKnownText && fileExtension != "pdf" && !EditorFileTypes.isImageFile(url)
-                if isKnownBinary || (canDetectBinary && !TextFileEncoding.looksLikeText(fileData)) {
-                    DispatchQueue.main.async {
-                        guard self.currentLoadID == loadID else { return }
-                        self.editorController.loadBinaryDocument(url: url, data: fileData)
-                        self.currentPDFURL = nil
-                        if recordInRecents { self.recordRecent(url) }
-                    }
-                    return
-                }
                 // LyX files need conversion; every other text file is simply
                 // decoded (BOM-aware UTF-8/UTF-16, then Windows-1252/Latin-1).
                 let content: String
@@ -2129,21 +2135,16 @@ struct ContentView: View {
     @discardableResult
     private func performSave(to url: URL) -> Bool {
         if editorController.currentFileType == .binary {
-            let data: Data
             do {
-                data = try editorController.prepareBinaryDataForSave()
-            } catch {
-                editorController.binaryParseError = error.localizedDescription
-                editorController.showStatus("Invalid hex bytes: \(error.localizedDescription)", duration: 4)
-                return false
-            }
-            do {
-                try data.write(to: url, options: .atomic)
-                editorController.syncSavedBinaryContent(data)
+                _ = try editorController.writeBinaryWindow(to: url)
                 editorController.noteDiskState(for: url)
                 recordRecent(url)
                 editorController.showStatus("Binary file saved", duration: 2)
                 return true
+            } catch let parseError as BinaryHex.ParseError {
+                editorController.binaryParseError = parseError.localizedDescription
+                editorController.showStatus("Invalid hex bytes: \(parseError.localizedDescription)", duration: 4)
+                return false
             } catch {
                 print("[ERROR] Failed to save binary file \(url.lastPathComponent): \(error)")
                 editorController.showStatus("Failed to save binary file: \(error.localizedDescription)", duration: 4)
