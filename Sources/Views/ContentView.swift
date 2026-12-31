@@ -689,8 +689,14 @@ struct ContentView: View {
             // reloading would be a no-op that still tears down and rebuilds
             // the preview — the "viewer never stays open" loop. Just adopt the
             // new disk state instead.
-            if let disk = try? String(contentsOf: url, encoding: .utf8),
-               disk == editorController.sourceCode {
+            if editorController.currentFileType == .binary {
+                if let diskData = try? Data(contentsOf: url),
+                   diskData == editorController.binaryData {
+                    editorController.noteDiskState(for: url)
+                    return
+                }
+            } else if let disk = try? String(contentsOf: url, encoding: .utf8),
+                      disk == editorController.sourceCode {
                 editorController.noteDiskState(for: url)
                 return
             }
@@ -1581,7 +1587,10 @@ struct ContentView: View {
 
     private var editorContent: some View {
         Group {
-            if editorController.currentFileType.isTextual {
+            if editorController.currentFileType == .binary, let url = selectedFile {
+                BinaryEditorView(fileURL: url, editorController: editorController)
+                    .environmentObject(themeManager)
+            } else if editorController.currentFileType.isTextual {
                 SourceEditor(
                     editorController.sourceCodeBinding,
                     // The grammar follows the file: Typst for `.typ`,
@@ -1921,29 +1930,56 @@ struct ContentView: View {
             return
         }
 
-        // Anything that is not an editable text file, a PDF or a raster image is
-        // shown in a preview instead of the text editor. The decision lives in
-        // `EditorFileTypes` so the editor and the loader can never disagree.
-        let isTextual = EditorFileTypes.isEditableTextFile(url)
-
-        if !isTextual && ext != "pdf" && !EditorFileTypes.isImageFile(url) {
-             // For non-text, update immediately as there is no content to read
-             self.editorController.currentFileURL = url
-             self.currentPDFURL = nil
-             return
+        // PDFs and raster images keep their existing preview path. Every
+        // other file is inspected as bytes: text opens in the normal editor,
+        // while binary data gets its own raw-byte/hex editor.
+        if ext == "pdf" || EditorFileTypes.isImageFile(url) {
+            self.editorController.currentFileURL = url
+            self.currentPDFURL = nil
+            return
         }
 
-        // 3. Load content in background
+        self.loadDocumentContent(url: url, loadID: loadID, recordInRecents: recordInRecents)
+    }
+
+    nonisolated private static let maxBinaryViewerBytes = 16 * 1024 * 1024
+
+    private func loadDocumentContent(url: URL, loadID: UUID, recordInRecents: Bool) {
         print("[DEBUG] loadFile: Dispatching background read")
+        let isKnownText = EditorFileTypes.isEditableTextFile(url)
+        let isKnownBinary = EditorFileTypes.isKnownBinaryFile(url)
         DispatchQueue.global(qos: .userInitiated).async {
             do {
+                let fileExtension = url.pathExtension.lowercased()
+                if !isKnownText,
+                   let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+                   fileSize > Self.maxBinaryViewerBytes {
+                    DispatchQueue.main.async {
+                        guard self.currentLoadID == loadID else { return }
+                        self.editorController.currentFileURL = url
+                        self.currentPDFURL = nil
+                        self.editorController.showStatus("File exceeds 16 MB binary editor limit; showing preview", duration: 4)
+                    }
+                    return
+                }
+                let fileData = try Data(contentsOf: url)
+                let canDetectBinary = !isKnownText && fileExtension != "pdf" && !EditorFileTypes.isImageFile(url)
+                if isKnownBinary || (canDetectBinary && !TextFileEncoding.looksLikeText(fileData)) {
+                    DispatchQueue.main.async {
+                        guard self.currentLoadID == loadID else { return }
+                        self.editorController.loadBinaryDocument(url: url, data: fileData)
+                        self.currentPDFURL = nil
+                        if recordInRecents { self.recordRecent(url) }
+                    }
+                    return
+                }
                 // LyX files need conversion; every other text file is simply
                 // decoded (BOM-aware UTF-8/UTF-16, then Windows-1252/Latin-1).
                 let content: String
-                if ext == "lyx" {
+                if fileExtension == "lyx" {
                     content = try LyxToTypstConverter.load(from: url)
                 } else {
-                    content = try TextFileEncoding.string(from: url).text
+                    content = TextFileEncoding.decode(fileData).text
                 }
                 print("[DEBUG] loadFile: Read success (len: \(content.count)). Dispatching main update (id: \(loadID))")
                 DispatchQueue.main.async {
@@ -1954,6 +1990,9 @@ struct ContentView: View {
                     
                     // Update State ATOMICALLY (as much as possible)
                     self.editorController.currentFileURL = url
+                    if !EditorFileTypes.isEditableTextFile(url) {
+                        self.editorController.currentFileType = .text
+                    }
                     self.currentPDFURL = nil
                     self.reloadToken = UUID()
                     self.exportedPDFURL = url.deletingPathExtension().appendingPathExtension("pdf")
@@ -2089,6 +2128,28 @@ struct ContentView: View {
     
     @discardableResult
     private func performSave(to url: URL) -> Bool {
+        if editorController.currentFileType == .binary {
+            let data: Data
+            do {
+                data = try editorController.prepareBinaryDataForSave()
+            } catch {
+                editorController.binaryParseError = error.localizedDescription
+                editorController.showStatus("Invalid hex bytes: \(error.localizedDescription)", duration: 4)
+                return false
+            }
+            do {
+                try data.write(to: url, options: .atomic)
+                editorController.syncSavedBinaryContent(data)
+                editorController.noteDiskState(for: url)
+                recordRecent(url)
+                editorController.showStatus("Binary file saved", duration: 2)
+                return true
+            } catch {
+                print("[ERROR] Failed to save binary file \(url.lastPathComponent): \(error)")
+                editorController.showStatus("Failed to save binary file: \(error.localizedDescription)", duration: 4)
+                return false
+            }
+        }
         // Capture a rotating backup of the CURRENT on-disk content before overwriting.
         // Only fires on explicit Save (not on .note auto-save), guarding against the
         // insert-clears-text class of bugs where a save would otherwise destroy good work.

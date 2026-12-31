@@ -14,6 +14,86 @@ import Foundation
 /// callers can display it. Saving stays UTF-8 — the Typst CLI requires UTF-8 sources,
 /// so normalizing on save is the correct behavior for this editor.
 enum TextFileEncoding {
+    /// Content-based fallback for files whose extension is unknown. A BOM is
+    /// authoritative; otherwise reject NUL-containing data and require a
+    /// useful proportion of printable text. This avoids treating arbitrary
+    /// Latin-1 bytes as a document merely because a decoder can map them.
+    static func looksLikeText(_ data: Data) -> Bool {
+        if data.isEmpty { return true }
+        let sample = data.prefix(64_000)
+        if sample.starts(with: [0xEF, 0xBB, 0xBF]) {
+            guard let text = String(data: sample.dropFirst(3), encoding: .utf8) else { return false }
+            return hasLowControlRatio(text)
+        }
+        if sample.starts(with: [0x00, 0x00, 0xFE, 0xFF]) {
+            let aligned = sample.prefix(sample.count - (sample.count % 4))
+            guard aligned.count >= 4,
+                  let text = String(data: aligned.dropFirst(4), encoding: .utf32BigEndian) else {
+                return false
+            }
+            return hasLowControlRatio(text)
+        }
+        if sample.starts(with: [0xFF, 0xFE, 0x00, 0x00]) {
+            let aligned = sample.prefix(sample.count - (sample.count % 4))
+            guard aligned.count >= 4,
+                  let text = String(data: aligned.dropFirst(4), encoding: .utf32LittleEndian) else {
+                return false
+            }
+            return hasLowControlRatio(text)
+        }
+        if sample.starts(with: [0xFE, 0xFF]) {
+            let aligned = sample.prefix(sample.count - (sample.count % 2))
+            guard aligned.count >= 2,
+                  let text = String(data: aligned.dropFirst(2), encoding: .utf16BigEndian) else {
+                return false
+            }
+            return hasLowControlRatio(text)
+        }
+        if sample.starts(with: [0xFF, 0xFE]) {
+            let aligned = sample.prefix(sample.count - (sample.count % 2))
+            guard aligned.count >= 2,
+                  let text = String(data: aligned.dropFirst(2), encoding: .utf16LittleEndian) else {
+                return false
+            }
+            return hasLowControlRatio(text)
+        }
+        if sample.contains(0) {
+            // BOM-less UTF-16 is text only when its NUL parity is strong and
+            // the decoded scalars actually look like Basic Latin / common text
+            // rather than a short binary header with a coincidental NUL byte.
+            guard sample.count >= 16,
+                  let decoded = decodeBOMLessUTF16(sample) else { return false }
+            let text = decoded.0
+            let asciiCount = text.unicodeScalars.filter {
+                $0.value == 0x09 || $0.value == 0x0A || $0.value == 0x0D || (0x20...0x7E).contains($0.value)
+            }.count
+            guard !text.isEmpty, Double(asciiCount) / Double(text.unicodeScalars.count) >= 0.50 else {
+                return false
+            }
+            return hasLowControlRatio(text)
+        }
+        if let utf8Text = String(data: sample, encoding: .utf8) {
+            return hasLowControlRatio(utf8Text)
+        }
+        // Legacy single-byte fallback (Windows-1252 / Latin-1): require mostly
+        // ASCII so compressed/encrypted NUL-free binary streams aren't opened as text.
+        let highBytes = sample.filter { $0 >= 0x80 }.count
+        guard Double(highBytes) / Double(sample.count) < 0.30,
+              let legacyText = String(data: sample, encoding: .windowsCP1252) else {
+            return false
+        }
+        return hasLowControlRatio(legacyText)
+    }
+
+    private static func hasLowControlRatio(_ text: String) -> Bool {
+        guard !text.isEmpty else { return true }
+        let disallowedControls = text.unicodeScalars.filter { scalar in
+            scalar.properties.generalCategory == .control &&
+                scalar.value != 0x0A && scalar.value != 0x0D && scalar.value != 0x09
+        }
+        return Double(disallowedControls.count) / Double(text.unicodeScalars.count) < 0.05
+    }
+
     struct Decoded {
         let text: String
         let encoding: String.Encoding

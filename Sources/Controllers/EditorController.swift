@@ -60,6 +60,7 @@ class EditorController: NSObject, ObservableObject {
         case markdown
         case image
         case pdf
+        case binary
         case other
         
         var isTextual: Bool {
@@ -605,6 +606,9 @@ class EditorController: NSObject, ObservableObject {
     @Published var currentFileURL: URL? {
         didSet {
             updateFileType()
+            if currentFileURL != oldValue {
+                clearBinaryDocument()
+            }
             guard currentFileURL != oldValue else { return }
             projectContext.chat.updateContext(projectRoot: projectRootURL, currentFileURL: currentFileURL)
             OpenDocumentRegistry.shared.updateEditor(
@@ -803,7 +807,11 @@ class EditorController: NSObject, ObservableObject {
         if let url = currentFileURL {
             AutoRecoveryManager.shared.clearRecovery(for: url)
         }
-        savedContent = sourceCode
+        if currentFileType == .binary {
+            syncSavedBinaryContent(binaryData ?? Data())
+        } else {
+            savedContent = sourceCode
+        }
         hasUnsavedChanges = false
     }
 
@@ -814,6 +822,7 @@ class EditorController: NSObject, ObservableObject {
         savedContent = ""
         hasUnsavedChanges = false
         sourceCode = ""
+        clearBinaryDocument()
         editorState = .init()
         // The highlight grammar is chosen per document; drop the latch so the
         // next file is judged on its own size rather than inheriting this one.
@@ -915,6 +924,95 @@ class EditorController: NSObject, ObservableObject {
         }
     }
     private var savedContent: String = ""
+    /// Maximum file size whose full hex string is editable inline (256 KB).
+    /// Larger binary files (up to 16 MB) remain viewable in the hex/ASCII table.
+    static let maxInlineEditableBinaryBytes = 256 * 1024
+
+    /// Binary documents use raw bytes rather than `sourceCode`. Keeping this
+    /// separate prevents a hex edit from being written as UTF-8 text.
+    @Published var binaryData: Data? {
+        didSet {
+            binaryRows = BinaryHex.rows(binaryData ?? Data())
+            recomputeBinaryDirtyState()
+        }
+    }
+    @Published private(set) var binaryRows: [BinaryHex.Row] = []
+    @Published var binaryHexText: String = "" {
+        didSet {
+            recomputeBinaryDirtyState()
+        }
+    }
+    @Published var binaryParseError: String?
+    private var savedBinaryData: Data?
+    private var formattedBinaryHexBaseline: String = ""
+
+    var isBinaryInlineEditable: Bool {
+        (binaryData?.count ?? 0) <= Self.maxInlineEditableBinaryBytes
+    }
+
+    private func recomputeBinaryDirtyState() {
+        guard currentFileType == .binary else { return }
+        let bytesChanged = binaryData != savedBinaryData
+        let textDraftChanged = isBinaryInlineEditable && (binaryHexText != formattedBinaryHexBaseline)
+        hasUnsavedChanges = bytesChanged || textDraftChanged
+    }
+
+    func clearBinaryDocument() {
+        savedBinaryData = nil
+        formattedBinaryHexBaseline = ""
+        binaryParseError = nil
+        binaryData = nil
+        binaryRows = []
+        binaryHexText = ""
+    }
+
+    func loadBinaryDocument(url: URL, data: Data) {
+        if currentFileURL != url {
+            currentFileURL = url
+        }
+        currentFileType = .binary
+        sourceCode = ""
+        savedContent = ""
+        savedBinaryData = data
+        binaryParseError = nil
+        let formatted = data.count <= Self.maxInlineEditableBinaryBytes ? BinaryHex.format(data) : ""
+        formattedBinaryHexBaseline = formatted
+        binaryData = data
+        binaryHexText = formatted
+        hasUnsavedChanges = false
+        noteDiskState(for: url)
+        showStatus("Binary file loaded", duration: 2)
+    }
+
+    func applyBinaryHexText(_ text: String) throws {
+        let data = try BinaryHex.parse(text)
+        let formatted = data.count <= Self.maxInlineEditableBinaryBytes ? BinaryHex.format(data) : ""
+        binaryParseError = nil
+        formattedBinaryHexBaseline = formatted
+        binaryData = data
+        binaryHexText = formatted
+    }
+
+    /// Ensures any unapplied hex draft in `binaryHexText` is parsed into
+    /// `binaryData` before writing to disk on Cmd+S.
+    func prepareBinaryDataForSave() throws -> Data {
+        if isBinaryInlineEditable && binaryHexText != formattedBinaryHexBaseline {
+            try applyBinaryHexText(binaryHexText)
+        }
+        return binaryData ?? Data()
+    }
+
+    func syncSavedBinaryContent(_ data: Data) {
+        savedBinaryData = data
+        let formatted = data.count <= Self.maxInlineEditableBinaryBytes ? BinaryHex.format(data) : ""
+        formattedBinaryHexBaseline = formatted
+        if isBinaryInlineEditable {
+            binaryHexText = formatted
+        }
+        binaryParseError = nil
+        hasUnsavedChanges = false
+    }
+
     @Published var viewMode: ViewMode = .both
     @Published var isVerticalSplit: Bool = true
     @Published var colorBlindnessMode: ColorBlindnessMode = .none
@@ -1174,8 +1272,15 @@ class EditorController: NSObject, ObservableObject {
         default:
             // Every other text file — source code, JSON, XML, YAML, logs —
             // opens in the plain text editor. `EditorFileTypes` is the one
-            // place that decides what counts as text.
-            currentFileType = EditorFileTypes.isEditableTextFile(url) ? .text : .other
+            // place that decides what counts as text. Preserve `.binary` if
+            // this URL is already loaded as a binary document.
+            if EditorFileTypes.isEditableTextFile(url) {
+                currentFileType = .text
+            } else if currentFileType == .binary && binaryData != nil {
+                currentFileType = .binary
+            } else {
+                currentFileType = .other
+            }
         }
         applyTheme() // Auto-update the theme if the file type switches natively
     }

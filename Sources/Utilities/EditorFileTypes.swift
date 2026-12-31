@@ -207,6 +207,22 @@ enum EditorFileTypes {
         url.pathExtension.lowercased() == "pdf"
     }
 
+    static let binaryExtensions: Set<String> = [
+        "bin", "dat", "raw", "wasm", "o", "a", "dylib", "so", "dll", "exe",
+        "class", "pyc", "pyo", "sqlite", "sqlite3", "db", "zip", "gz", "tgz",
+        "bz2", "xz", "zst", "7z", "tar", "dmg", "icns", "woff", "woff2",
+        "ttf", "otf", "mp3", "m4a", "wav", "flac", "ogg", "mp4", "mov", "avi",
+    ]
+
+    /// True when the extension is a known non-text binary format (excluding
+    /// PDFs and raster images, which have dedicated preview panes).
+    static func isKnownBinaryFile(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        guard !ext.isEmpty else { return false }
+        if isPDF(url) || isImageFile(url) || isEditableTextFile(url) { return false }
+        return binaryExtensions.contains(ext)
+    }
+
     // MARK: - Queries
 
     /// True for `.typ` and `.note`.
